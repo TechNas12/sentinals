@@ -1,0 +1,8 @@
+artifacts/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+uv.lock
+.env
