@@ -7,10 +7,15 @@ dependencies = [
     "rich>=13.0",
     "gitpython>=3.1",
     "python-dotenv>=1.0",
+    "fastapi>=0.165.2",
+    "uvicorn[standard]>=0.55.0",
+    "pyjwt[crypto]>=2.15.1",
+    "httpx>=0.29.0",
 ]
 
 [project.scripts]
 demo1 = "demo_1.__main__:main"
+sentinals-api = "demo_1.api:run"
 
 [build-system]
 requires = ["hatchling"]
