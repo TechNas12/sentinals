@@ -87,6 +87,34 @@ class GitHubApp:
         )
         return resp
 
+    def download_tarball(self, owner: str, repo: str, ref: str, max_bytes: int) -> bytes:
+        """Download a repo snapshot (.tar.gz) at `ref`, refusing anything over `max_bytes`.
+
+        GitHub answers with a redirect to codeload.github.com; httpx drops the
+        Authorization header when it follows a redirect to another host.
+        """
+        chunks: list[bytes] = []
+        size = 0
+        with self._client.stream(
+            "GET",
+            f"/repos/{owner}/{repo}/tarball/{ref}",
+            headers={"Authorization": f"Bearer {self._installation_token()}"},
+            follow_redirects=True,
+            timeout=120,
+        ) as resp:
+            if resp.status_code == 404:
+                raise GitHubAppError("Repository not found or the app has no access")
+            if resp.status_code >= 400:
+                raise GitHubAppError(f"Could not download the repository ({resp.status_code})")
+            for chunk in resp.iter_bytes():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise GitHubAppError(
+                        f"Repository snapshot is larger than {max_bytes // (1024 * 1024)} MB"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+
     def list_repos(self) -> list[dict]:
         repos: list[dict] = []
         page = 1

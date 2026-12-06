@@ -1,0 +1,64 @@
+# Action Log — demo_1 (Sentinals)
+
+A running record of every action taken on this project, oldest first.
+New entries go at the bottom. When work listed as uncommitted is committed, update its **Status** with the commit sha.
+
+Entry format:
+
+```
+### YYYY-MM-DD — <short title>
+- **What:** what was done
+- **Files:** files touched
+- **Why:** reason / request it came from
+- **Status:** done | in progress (uncommitted) | committed in <sha>
+```
+
+---
+
+## 2026-12-03
+
+### 2026-12-03 — Repository initialised
+- **What:** Created the `demo_1` Python package with a CLI entry point, commands, config loading and utilities; set up `pyproject.toml`, `.python-version`, `.gitignore` and `.env.example`.
+- **Files:** `src/demo_1/__init__.py`, `src/demo_1/__main__.py`, `src/demo_1/cli.py`, `src/demo_1/commands.py`, `src/demo_1/config.py`, `src/demo_1/utils.py`, `pyproject.toml`, `.python-version`, `.gitignore`, `.env.example`
+- **Why:** Project bootstrap.
+- **Status:** committed in `c0d183d`
+
+## 2026-12-06
+
+### 2026-12-06 — Web UI created and connected to the GitHub App
+- **What:**
+  - Backend: FastAPI server (`sentinals-api`, port 8000) exposing repo, repo detail and pull-request endpoints; GitHub App authentication (JWT → installation token).
+  - Frontend: Next.js dashboard in `dashboard/` with a sidebar, repo navigation, and a repo page showing stats (language, default branch, open PR count, last push) and open pull requests; API client in `lib/api.ts`.
+  - Dev setup: `.claude/launch.json` for the preview servers; new env keys in `.env.example`.
+- **Files:** `src/demo_1/api.py`, `src/demo_1/github_app.py`, `pyproject.toml`, `.env.example`, `.gitignore`, `.claude/launch.json`, `dashboard/**` (incl. `src/app/layout.tsx`, `src/app/page.tsx`, `src/app/repos/[owner]/[repo]/page.tsx`, `src/components/Sidebar.tsx`, `src/components/SidebarSection.tsx`, `src/components/RepoNav.tsx`, `src/lib/api.ts`)
+- **Why:** Give the project a web UI backed by the GitHub App.
+- **Status:** committed in `e8060ca`
+
+### 2026-12-06 — Language bar and git commit graph on the repo page
+- **What:**
+  - Backend: added `GET /api/repos/{owner}/{repo}/languages` (bytes per language with percentages, largest first) and `GET /api/repos/{owner}/{repo}/commit-graph` (404 when the app has no access, 502 on GitHub errors).
+  - Backend: new `commit_graph.py` — collects commits from every branch, de-duplicates them, and orders them topologically with newest first (like `git log --graph --date-order`); capped at 30 branches / 100 commits per branch / 300 commits total.
+  - Frontend: `getLanguages` / `getCommitGraph` and their types in `lib/api.ts`.
+  - Frontend: `LanguageBar` component with GitHub linguist colors (`lib/languageColors.ts`); languages under 0.5% grouped as "Other".
+  - Frontend: `GitGraph` component with lane layout (`lib/gitGraph.ts`) drawn as SVG dots and edges.
+  - Repo page: new "Languages" and "Commit graph" cards; the commit graph streams in behind a Suspense skeleton.
+- **Files:** `src/demo_1/api.py`, `src/demo_1/commit_graph.py` (new), `dashboard/src/lib/api.ts`, `dashboard/src/lib/gitGraph.ts` (new), `dashboard/src/lib/languageColors.ts` (new), `dashboard/src/components/GitGraph.tsx` (new), `dashboard/src/components/LanguageBar.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/page.tsx`
+- **Why:** Show a repo's language breakdown and branch/commit history in the dashboard.
+- **Status:** in progress (uncommitted)
+
+### 2026-12-06 — Action log started
+- **What:** Created this log, back-filled the history above, and added a `CLAUDE.md` rule so every future change is appended here.
+- **Files:** `docs/ACTION_LOG.md` (new), `CLAUDE.md` (new)
+- **Why:** Requested: keep a record of every action taken on the project.
+- **Status:** done (uncommitted)
+
+### 2026-12-06 — AI security audit for repos the GitHub App can access
+- **What:**
+  - Backend: new `security_audit.py`. It downloads the default-branch tarball and reads it in memory (nothing is extracted or executed). It picks security-relevant files within a 150 KB budget, and flags sensitive files (`.env`, keys, credential stores) locally without sending them to the model. Then three LLM passes run: a STRIDE threat model, a file review in batches, and triage (merge duplicates, re-rank severity, attack chains). Every finding's evidence quote is checked against the real file; unverifiable findings are dropped and line numbers corrected. Secrets in evidence are masked. Runs are saved to `artifacts/audits/<owner>__<repo>/<id>.json`, one run per repo at a time.
+  - Backend: new `llm.py` (OpenAI structured outputs via `chat.completions.parse`, reads `OPENAI_API_KEY` / `OPENAI_MODEL` / `OPENAI_BASE_URL`). Added `GitHubApp.download_tarball`.
+  - API: `POST /api/repos/{owner}/{repo}/audit` (202). It requires `Content-Type: application/json` so other sites can't trigger paid runs; it returns 404 for no access, 500 when the OpenAI key is missing, and 409 when a run is already active. Also `GET .../audit` (latest run) and `GET .../audits` (history).
+  - Dashboard: new `/repos/[owner]/[repo]/security` page with a Run audit button (server action + `router.refresh()` polling while running). It shows severity counts, findings with GitHub line links, attack chains, the threat model and coverage. Added a "Security audit" link on the repo page; the sidebar keeps the repo highlighted on sub-pages.
+  - Dependency: `openai` added to `pyproject.toml`.
+- **Files:** `src/demo_1/security_audit.py` (new), `src/demo_1/llm.py` (new), `src/demo_1/github_app.py`, `src/demo_1/api.py`, `pyproject.toml`, `dashboard/src/lib/api.ts`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/security/actions.ts` (new), `dashboard/src/components/AuditControls.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/page.tsx`, `dashboard/src/components/RepoNav.tsx`
+- **Why:** Requested: a security audit (threats, vulnerabilities, attack paths) of the repositories available to the GitHub App, using an AI threat model and triage.
+- **Status:** done (uncommitted). Tested end to end against a fake OpenAI-compatible server; not yet run against real OpenAI, because `OPENAI_API_KEY` is empty in `.env`.

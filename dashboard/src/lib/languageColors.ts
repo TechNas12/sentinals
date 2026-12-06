@@ -1,0 +1,58 @@
+// Language colors as GitHub shows them (from github-linguist's languages.yml).
+// Each color belongs to the language itself, so it never changes with order.
+const COLORS: Record<string, string> = {
+  Astro: "#ff5a03",
+  Batchfile: "#C1F12E",
+  Blade: "#f7523f",
+  C: "#555555",
+  "C#": "#178600",
+  "C++": "#f34b7d",
+  CMake: "#DA3434",
+  CSS: "#663399",
+  Cython: "#fedf5b",
+  Dart: "#00B4AB",
+  Dockerfile: "#384d54",
+  EJS: "#a91e50",
+  Elixir: "#6e4a7e",
+  Go: "#00ADD8",
+  Handlebars: "#f7931e",
+  Haskell: "#5e5086",
+  HCL: "#844FBA",
+  HTML: "#e34c26",
+  Java: "#b07219",
+  JavaScript: "#f1e05a",
+  "Jupyter Notebook": "#DA5B0B",
+  Kotlin: "#A97BFF",
+  Less: "#1d365d",
+  Lua: "#000080",
+  Makefile: "#427819",
+  MATLAB: "#e16737",
+  MDX: "#fcb32c",
+  Nix: "#7e7eff",
+  "Objective-C": "#438eff",
+  Perl: "#0298c3",
+  PHP: "#4F5D95",
+  PowerShell: "#012456",
+  Procfile: "#3B2F63",
+  Pug: "#a86454",
+  Python: "#3572A5",
+  R: "#198CE7",
+  Ruby: "#701516",
+  Rust: "#dea584",
+  Scala: "#c22d40",
+  SCSS: "#c6538c",
+  Shell: "#89e051",
+  Solidity: "#AA6746",
+  Svelte: "#ff3e00",
+  Swift: "#F05138",
+  TeX: "#3D6117",
+  Twig: "#c1d026",
+  TypeScript: "#3178c6",
+  Vue: "#41b883",
+};
+
+const FALLBACK = "#8b949e";
+
+export function languageColor(name: string): string {
+  return COLORS[name] ?? FALLBACK;
+}

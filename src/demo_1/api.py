@@ -5,11 +5,15 @@ Run with:  uv run sentinals-api   (serves on http://localhost:8000)
 
 from functools import lru_cache
 
+import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from demo_1.commit_graph import RepoNotFound, build_commit_graph
 from demo_1.github_app import GitHubApp, GitHubAppError
+from demo_1.llm import LLM, LLMError
+from demo_1.security_audit import AuditBusy, audits, valid_name
 
 APP_SLUG = "sentinals-technas12"
 
@@ -116,6 +120,78 @@ def repo_pulls(owner: str, repo: str) -> list[dict]:
         }
         for p in pulls
     ]
+
+
+@app.get("/api/repos/{owner}/{repo}/languages")
+def repo_languages(owner: str, repo: str) -> list[dict]:
+    """Bytes of code per language, largest first, with percentages like GitHub shows."""
+    data: dict[str, int] = _get_json(f"/repos/{owner}/{repo}/languages")
+    total = sum(data.values())
+    if not total:
+        return []
+    return [
+        {"name": name, "bytes": size, "percent": round(size * 100 / total, 1)}
+        for name, size in sorted(data.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+
+
+@app.get("/api/repos/{owner}/{repo}/commit-graph")
+def repo_commit_graph(owner: str, repo: str) -> dict:
+    """Commits from every branch, children before parents, for drawing a git graph."""
+    try:
+        return build_commit_graph(_gh(), owner, repo)
+    except RepoNotFound as exc:
+        raise HTTPException(status_code=404, detail="Not found or the app has no access") from exc
+    except (GitHubAppError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub error: {exc}") from exc
+
+
+def _check_names(owner: str, repo: str) -> None:
+    if not (valid_name(owner) and valid_name(repo)):
+        raise HTTPException(status_code=400, detail="Invalid owner or repository name")
+
+
+@app.post("/api/repos/{owner}/{repo}/audit", status_code=202)
+def start_audit(owner: str, repo: str, request: Request) -> dict:
+    """Start an AI security audit of the repo's default branch (runs in the background).
+
+    Requires a JSON content type: browsers can't send that cross-site without a CORS
+    preflight, and CORS here only allows GET, so other websites can't start paid runs.
+    """
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        raise HTTPException(status_code=415, detail="Send Content-Type: application/json")
+    _check_names(owner, repo)
+    r = _get_json(f"/repos/{owner}/{repo}")
+    try:
+        llm = LLM()
+    except LLMError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    info = {
+        "owner": r["owner"]["login"],
+        "repo": r["name"],
+        "full_name": r["full_name"],
+        "html_url": r["html_url"],
+        "private": r["private"],
+        "default_branch": r["default_branch"],
+    }
+    try:
+        run = audits.start(_gh(), llm, info)
+    except AuditBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"run_id": run["id"], "status": run["status"]}
+
+
+@app.get("/api/repos/{owner}/{repo}/audit")
+def latest_audit(owner: str, repo: str) -> dict | None:
+    """The latest audit run (running or finished), or null if the repo was never audited."""
+    _check_names(owner, repo)
+    return audits.latest(owner, repo)
+
+
+@app.get("/api/repos/{owner}/{repo}/audits")
+def audit_history(owner: str, repo: str) -> list[dict]:
+    _check_names(owner, repo)
+    return audits.history(owner, repo)
 
 
 def run() -> None:

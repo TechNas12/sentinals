@@ -31,7 +31,7 @@ export function RepoNav({ repos }: { repos: RepoSummary[] }) {
         <ul className="space-y-0.5">
           {shown.map((r) => {
             const href = `/repos/${r.owner}/${r.name}`;
-            const active = pathname === href;
+            const active = pathname === href || pathname.startsWith(`${href}/`);
             return (
               <li key={r.full_name}>
                 <Link
