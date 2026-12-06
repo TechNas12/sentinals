@@ -87,6 +87,27 @@ class GitHubApp:
         )
         return resp
 
+    def request(
+        self, method: str, path: str, json: dict | None = None, params: dict | None = None
+    ) -> httpx.Response:
+        """Any API call as the installation (used for writes: reviews, comments)."""
+        return self._client.request(
+            method,
+            path,
+            json=json,
+            params=params,
+            headers={"Authorization": f"Bearer {self._installation_token()}"},
+        )
+
+    def app_slug(self) -> str:
+        """The app's slug; its bot account is "<slug>[bot]"."""
+        if not getattr(self, "_slug", None):
+            resp = self._client.get("/app", headers={"Authorization": f"Bearer {self._app_jwt()}"})
+            if resp.status_code != 200:
+                raise GitHubAppError(f"Could not read the app ({resp.status_code})")
+            self._slug = resp.json()["slug"]
+        return self._slug
+
     def download_tarball(self, owner: str, repo: str, ref: str, max_bytes: int) -> bytes:
         """Download a repo snapshot (.tar.gz) at `ref`, refusing anything over `max_bytes`.
 

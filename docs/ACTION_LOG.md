@@ -68,3 +68,16 @@ Entry format:
 - **Files:** all files listed in the three entries above; `docs/ACTION_LOG.md`
 - **Why:** Requested: commit the changes on a new branch.
 - **Status:** committed in `f7722bc`; this log update committed separately on the same branch
+
+### 2026-12-06 — Security-only PR review bot (CodeRabbit-style)
+- **What:**
+  - New `pr_review.py`. It runs when the GitHub App's `pull_request` webhook fires (opened, reopened, synchronize, ready_for_review; drafts and closed PRs are skipped).
+    - **Input:** it reads the PR's diffs and fetches each changed file at the PR head; nothing is cloned or executed. Sensitive files (`.env`, keys) are flagged without being read.
+    - **Review:** the LLM reviews the changes for security issues only. Every evidence quote is verified against the file at the head, then triaged.
+    - **Posting:** new findings on changed lines are posted as inline review comments; committed sensitive files get file-level comments. One summary comment (risk, findings table, attack chains, details) is created once and updated on every push. Already-posted findings are recognised by a fingerprint and not posted again, and a push during a run queues one more run. Model text is sanitised so it can't @-mention people or forge markers.
+  - API: `POST /api/webhooks/github` (HMAC-SHA256 signature check with `GITHUB_WEBHOOK_SECRET`; ignores other installations). `POST /api/repos/{owner}/{repo}/pulls/{number}/security-review` (manual run, `?dry_run=true` to build without posting) and `GET` of the same path (latest run). Records go to `artifacts/pr_reviews/`.
+  - `security_audit.py`: triage, evidence and file-filter helpers made reusable (`triage_prompt`, `apply_triage`, `evidence_lines`, `is_sensitive`, `skip_reason`, `now_iso`). `github_app.py`: `request()` for writes and `app_slug()`.
+  - `smee.py`: `uv run python -m demo_1.smee` forwards webhooks from `SMEE_URL` to the local API. `.env.example` documents `SENTINALS_REVIEW_DRY_RUN`.
+- **Files:** `src/demo_1/pr_review.py` (new), `src/demo_1/smee.py` (new), `src/demo_1/api.py`, `src/demo_1/github_app.py`, `src/demo_1/security_audit.py`, `.env.example`
+- **Why:** Requested: on the PR, analyse the code changes and post a security audit the way CodeRabbit reviews, but for security issues only.
+- **Status:** in progress (uncommitted). Tested in dry-run mode on PR #1 (real GitHub reads, fake OpenAI server, signed test webhooks); nothing has been posted on GitHub yet.

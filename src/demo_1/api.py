@@ -3,6 +3,10 @@
 Run with:  uv run sentinals-api   (serves on http://localhost:8000)
 """
 
+import hashlib
+import hmac
+import json
+import os
 from functools import lru_cache
 
 import httpx
@@ -13,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from demo_1.commit_graph import RepoNotFound, build_commit_graph
 from demo_1.github_app import GitHubApp, GitHubAppError
 from demo_1.llm import LLM, LLMError
+from demo_1.pr_review import REVIEW_ACTIONS, dry_run_forced, pr_reviews
 from demo_1.security_audit import AuditBusy, audits, valid_name
 
 APP_SLUG = "sentinals-technas12"
@@ -192,6 +197,74 @@ def latest_audit(owner: str, repo: str) -> dict | None:
 def audit_history(owner: str, repo: str) -> list[dict]:
     _check_names(owner, repo)
     return audits.history(owner, repo)
+
+
+def _llm_or_500() -> LLM:
+    try:
+        return LLM()
+    except LLMError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/repos/{owner}/{repo}/pulls/{number}/security-review", status_code=202)
+def start_pr_review(owner: str, repo: str, number: int, request: Request, dry_run: bool = False) -> dict:
+    """Review a PR for security issues and post the result on it (dry_run: build it, don't post)."""
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        raise HTTPException(status_code=415, detail="Send Content-Type: application/json")
+    _check_names(owner, repo)
+    pr = _get_json(f"/repos/{owner}/{repo}/pulls/{number}")
+    run = pr_reviews.start(
+        _gh(),
+        _llm_or_500(),
+        pr["base"]["repo"]["owner"]["login"],
+        pr["base"]["repo"]["name"],
+        number,
+        dry_run or dry_run_forced(),
+    )
+    return {"status": run["status"], "dry_run": run["dry_run"]}
+
+
+@app.get("/api/repos/{owner}/{repo}/pulls/{number}/security-review")
+def pr_review_status(owner: str, repo: str, number: int) -> dict | None:
+    _check_names(owner, repo)
+    return pr_reviews.latest(owner, repo, number)
+
+
+@app.post("/api/webhooks/github", status_code=202)
+async def github_webhook(request: Request) -> dict:
+    """GitHub App webhook (forwarded by smee). Reviews PRs when they are opened or pushed to."""
+    secret = os.getenv("GITHUB_WEBHOOK_SECRET")
+    if not secret:
+        raise HTTPException(status_code=500, detail="GITHUB_WEBHOOK_SECRET is not set in .env")
+    body = await request.body()
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(request.headers.get("x-hub-signature-256", ""), expected):
+        raise HTTPException(status_code=401, detail="Bad webhook signature")
+
+    event = request.headers.get("x-github-event", "")
+    if event == "ping":
+        return {"ok": True}
+    if event != "pull_request":
+        return {"ignored": f"event {event}"}
+    payload = json.loads(body)
+    action = payload.get("action")
+    pr = payload.get("pull_request") or {}
+    if action not in REVIEW_ACTIONS:
+        return {"ignored": f"action {action}"}
+    if pr.get("draft") or pr.get("state") != "open":
+        return {"ignored": "draft or closed pull request"}
+    gh = _gh()
+    if str((payload.get("installation") or {}).get("id")) != str(gh.installation_id):
+        return {"ignored": "another installation"}
+    try:
+        llm = LLM()
+    except LLMError as exc:
+        return {"ignored": str(exc)}
+    repo_info = payload["repository"]
+    run = pr_reviews.start(
+        gh, llm, repo_info["owner"]["login"], repo_info["name"], pr["number"], dry_run_forced()
+    )
+    return {"status": run["status"], "pull_request": pr["number"]}
 
 
 def run() -> None:

@@ -209,7 +209,7 @@ RISKY_CONTENT = re.compile(
 )
 
 
-def _is_sensitive(path: str) -> bool:
+def is_sensitive(path: str) -> bool:
     p = PurePosixPath(path)
     name = p.name
     if name in SENSITIVE_NAMES or p.suffix.lower() in SENSITIVE_EXT:
@@ -221,7 +221,7 @@ def _is_sensitive(path: str) -> bool:
     return name.startswith("service-account") and name.endswith(".json")
 
 
-def _skip_reason(path: str, size: int) -> str | None:
+def skip_reason(path: str, size: int) -> str | None:
     p = PurePosixPath(path)
     if any(part in SKIP_DIRS for part in p.parts[:-1]):
         return "vendored or generated directory"
@@ -268,11 +268,11 @@ def read_snapshot(data: bytes) -> tuple[dict[str, str], list[str], list[dict], l
                 continue
             path = parts[1]
             all_paths.append(path)
-            if _is_sensitive(path):
+            if is_sensitive(path):
                 sensitive.append(path)
                 skipped.append({"path": path, "reason": "sensitive file (not sent to the model)"})
                 continue
-            reason = _skip_reason(path, member.size)
+            reason = skip_reason(path, member.size)
             if reason:
                 skipped.append({"path": path, "reason": reason})
                 continue
@@ -413,7 +413,8 @@ def _review_prompt(repo: str, model: ThreatModel, batch: list[str], files: dict[
     )
 
 
-def _triage_prompt(repo: str, model: ThreatModel, findings: list[dict]) -> str:
+def triage_prompt(repo: str, context: str, findings: list[dict]) -> str:
+    """Ask the model to drop false positives, merge duplicates and re-rank. `context` says what is at stake."""
     brief = [
         {
             "id": f["id"],
@@ -427,14 +428,13 @@ def _triage_prompt(repo: str, model: ThreatModel, findings: list[dict]) -> str:
         for f in findings
     ]
     return (
-        f"Repository: {repo}\nThreat model summary: {model.summary}\n"
-        f"Assets: {json.dumps(model.assets)}\n\n"
+        f"Repository: {repo}\n{context}\n\n"
         "These findings were reported by file-by-file review and their evidence was verified "
         "against the code. Triage them:\n"
         "- For every id return a decision. keep=false only for clear false positives or "
         "issues with no security impact. Set duplicate_of to another id when two findings are "
         "the same root cause (keep the better one), otherwise null.\n"
-        "- severity: re-rank using the threat model (what is reachable, what is at stake).\n"
+        "- severity: re-rank using the context (what is reachable, what is at stake).\n"
         "- attack_chains: 0 to 4 realistic chains that combine findings into an attack path, "
         "described as steps. Use only the ids given. Describe, never provide working exploit code.\n"
         "- overall_risk and a 2-3 sentence summary for the repository owner.\n\n"
@@ -502,9 +502,44 @@ def mask_secrets(text: str) -> str:
     return _SECRET_TOKENS.sub(lambda m: _mask(m.group(1)), text)
 
 
-def _evidence_lines(text: str, start: int, end: int) -> str:
+def evidence_lines(text: str, start: int, end: int) -> str:
     lines = text.splitlines()
     return "\n".join(lines[start - 1 : end])
+
+
+def apply_triage(
+    verified: list[dict], triage: TriageResult
+) -> tuple[list[dict], list[dict], int, int]:
+    """Apply the model's triage decisions. Returns (kept, attack_chains, triaged_out, duplicates)."""
+    decisions = {d.id: d for d in triage.decisions}
+    by_id = {f["id"]: f for f in verified}
+    kept: list[dict] = []
+    triaged_out = duplicates = 0
+    for f in verified:
+        d = decisions.get(f["id"])
+        if d is None:
+            kept.append(f)
+            continue
+        if not d.keep:
+            triaged_out += 1
+            continue
+        if d.duplicate_of and d.duplicate_of != f["id"] and d.duplicate_of in by_id:
+            by_id[d.duplicate_of].setdefault("also_at", []).append(
+                {"file": f["file"], "line_start": f["line_start"], "line_end": f["line_end"]}
+            )
+            duplicates += 1
+            continue
+        f["severity"] = d.severity
+        f["triage_note"] = d.note
+        kept.append(f)
+    # A duplicate's target may itself have been dropped; keep only surviving ids.
+    kept_ids = {f["id"] for f in kept}
+    chains = []
+    for chain in triage.attack_chains:
+        ids = [i for i in chain.finding_ids if i in kept_ids]
+        if ids:
+            chains.append({**chain.model_dump(), "finding_ids": ids})
+    return kept, chains, triaged_out, duplicates
 
 
 # --------------------------------------------------------------------------- #
@@ -590,7 +625,7 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
                 **f.model_dump(exclude={"evidence_quote", "line_start", "line_end"}),
                 "line_start": start,
                 "line_end": end,
-                "evidence": mask_secrets(_evidence_lines(files[f.file], start, end)),
+                "evidence": mask_secrets(evidence_lines(files[f.file], start, end)),
                 "source": "llm",
             }
         )
@@ -598,40 +633,13 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
     for i, f in enumerate(verified, 1):
         f["id"] = f"F{i}"
 
-    triaged_out = 0
-    duplicates = 0
+    triaged_out = duplicates = 0
     attack_chains: list[dict] = []
     if verified:
         progress("Triaging findings")
-        triage = llm.parse(SYSTEM, _triage_prompt(repo, model, verified), TriageResult)
-        decisions = {d.id: d for d in triage.decisions}
-        by_id = {f["id"]: f for f in verified}
-        kept: list[dict] = []
-        for f in verified:
-            d = decisions.get(f["id"])
-            if d is None:
-                kept.append(f)
-                continue
-            if not d.keep:
-                triaged_out += 1
-                continue
-            if d.duplicate_of and d.duplicate_of != f["id"] and d.duplicate_of in by_id:
-                target = by_id[d.duplicate_of]
-                target.setdefault("also_at", []).append(
-                    {"file": f["file"], "line_start": f["line_start"], "line_end": f["line_end"]}
-                )
-                duplicates += 1
-                continue
-            f["severity"] = d.severity
-            f["triage_note"] = d.note
-            kept.append(f)
-        # A duplicate's target may itself have been dropped; keep only surviving ids.
-        kept_ids = {f["id"] for f in kept}
-        for chain in triage.attack_chains:
-            ids = [i for i in chain.finding_ids if i in kept_ids]
-            if ids:
-                attack_chains.append({**chain.model_dump(), "finding_ids": ids})
-        findings = kept
+        context = f"Threat model summary: {model.summary}\nAssets: {json.dumps(model.assets)}"
+        triage = llm.parse(SYSTEM, triage_prompt(repo, context, verified), TriageResult)
+        findings, attack_chains, triaged_out, duplicates = apply_triage(verified, triage)
         overall_risk, summary = triage.overall_risk, triage.summary
     else:
         findings = []
@@ -668,7 +676,7 @@ def valid_name(name: str) -> bool:
     return bool(_NAME.match(name)) and name not in {".", ".."}
 
 
-def _now() -> str:
+def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
@@ -711,7 +719,7 @@ class AuditManager:
                 "model": llm.model,
                 "status": "running",
                 "step": "Queued",
-                "started_at": _now(),
+                "started_at": now_iso(),
                 "finished_at": None,
                 "error": None,
                 "usage": llm.usage,
@@ -742,7 +750,7 @@ class AuditManager:
             run["status"] = "failed"
             run["error"] = str(exc) if isinstance(exc, (AuditError, GitHubAppError)) else f"{type(exc).__name__}: {exc}"
         finally:
-            run["finished_at"] = _now()
+            run["finished_at"] = now_iso()
             run["usage"] = dict(llm.usage)
             self._save(run)
             with self._lock:
