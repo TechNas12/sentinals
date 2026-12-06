@@ -80,4 +80,4 @@ Entry format:
   - `smee.py`: `uv run python -m demo_1.smee` forwards webhooks from `SMEE_URL` to the local API. `.env.example` documents `SENTINALS_REVIEW_DRY_RUN`.
 - **Files:** `src/demo_1/pr_review.py` (new), `src/demo_1/smee.py` (new), `src/demo_1/api.py`, `src/demo_1/github_app.py`, `src/demo_1/security_audit.py`, `.env.example`
 - **Why:** Requested: on the PR, analyse the code changes and post a security audit the way CodeRabbit reviews, but for security issues only.
-- **Status:** in progress (uncommitted). Tested in dry-run mode on PR #1 (real GitHub reads, fake OpenAI server, signed test webhooks); nothing has been posted on GitHub yet.
+- **Status:** committed in `cf1c05c` (pushed to PR #1). Tested in dry-run mode on PR #1 (real GitHub reads, fake OpenAI server, signed test webhooks); nothing has been posted on GitHub yet.
