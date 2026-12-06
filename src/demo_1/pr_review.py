@@ -427,7 +427,7 @@ def comment_body(f: dict) -> str:
     return "\n".join(lines)
 
 
-def summary_body(result: dict, run: dict, new_count: int) -> str:
+def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) -> str:
     pr = result["pr"]
     sha7 = pr["head_sha"][:7]
     findings = result["findings"]
@@ -484,6 +484,8 @@ def summary_body(result: dict, run: dict, new_count: int) -> str:
         f"{result['dropped']['triaged_out']} false positives, {result['dropped']['duplicates']} duplicates",
         "- Reviewed: " + (", ".join(f"`{p}`" for p in cov["files_reviewed"]) or "none"),
     ]
+    if dismissed:
+        out.append(f"- Dismissed by reviewers: {dismissed}")
     if skipped:
         out.append("- Skipped: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped[:40]))
     out += [
@@ -504,6 +506,11 @@ def post_review(gh: GitHubApp, owner: str, repo: str, result: dict, run: dict, d
     for c in _paginate(gh, f"/repos/{owner}/{repo}/pulls/{number}/comments"):
         if c.get("user", {}).get("login") == bot:
             posted_fps.update(FP_MARKER.findall(c.get("body") or ""))
+
+    # Findings a reviewer dismissed in chat are neither posted again nor listed.
+    dismissed = load_dismissed(owner, repo, number)
+    hidden = sum(1 for f in result["findings"] if f["fp"] in dismissed)
+    result = {**result, "findings": [f for f in result["findings"] if f["fp"] not in dismissed]}
 
     new = [f for f in result["findings"] if f["placement"] != "summary" and f["fp"] not in posted_fps]
     head_sha = result["pr"]["head_sha"]
@@ -532,7 +539,7 @@ def post_review(gh: GitHubApp, owner: str, repo: str, result: dict, run: dict, d
             "comments": comments,
         }
 
-    summary = summary_body(result, run, total_new)
+    summary = summary_body(result, run, total_new, hidden)
     existing = None
     for c in _paginate(gh, f"/repos/{owner}/{repo}/issues/{number}/comments"):
         if c.get("user", {}).get("login") == bot and SUMMARY_MARKER in (c.get("body") or ""):
@@ -586,8 +593,34 @@ def post_review(gh: GitHubApp, owner: str, repo: str, result: dict, run: dict, d
 # --------------------------------------------------------------------------- #
 
 
-def _record_path(owner: str, repo: str, number: int):
-    return get_artifacts_dir() / "pr_reviews" / f"{owner.lower()}__{repo.lower()}" / f"pr-{number}.json"
+def _record_path(owner: str, repo: str, number: int, suffix: str = ""):
+    folder = get_artifacts_dir() / "pr_reviews" / f"{owner.lower()}__{repo.lower()}"
+    return folder / f"pr-{number}{suffix}.json"
+
+
+def _read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _write_json(path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_dismissed(owner: str, repo: str, number: int) -> dict[str, dict]:
+    """Fingerprint -> who dismissed it and when."""
+    return _read_json(_record_path(owner, repo, number, ".dismissed"), {})
+
+
+def dismiss(owner: str, repo: str, number: int, fp: str, by: str, title: str) -> None:
+    dismissed = load_dismissed(owner, repo, number)
+    dismissed[fp] = {"by": by, "at": now_iso(), "title": title}
+    _write_json(_record_path(owner, repo, number, ".dismissed"), dismissed)
 
 
 class PRReviewManager:

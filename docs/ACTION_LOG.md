@@ -81,3 +81,17 @@ Entry format:
 - **Files:** `src/demo_1/pr_review.py` (new), `src/demo_1/smee.py` (new), `src/demo_1/api.py`, `src/demo_1/github_app.py`, `src/demo_1/security_audit.py`, `.env.example`
 - **Why:** Requested: on the PR, analyse the code changes and post a security audit the way CodeRabbit reviews, but for security issues only.
 - **Status:** committed in `cf1c05c` (pushed to PR #1). Tested in dry-run mode on PR #1 (real GitHub reads, fake OpenAI server, signed test webhooks); nothing has been posted on GitHub yet.
+
+### 2026-12-06 — Chat with the security reviewer in a PR (CodeRabbit-style)
+- **What:**
+  - New `pr_chat.py`. Mention the bot in the PR conversation (`@<app-slug>` or `@sentinals`) or reply to one of its inline comments, and it answers in that thread.
+    - **Commands:** `review` runs a new security review, `ignore` (in a finding's thread) dismisses that finding, and `help` lists the commands.
+    - **Questions:** anything else is answered by the LLM using the latest review, the finding being discussed, the code around it at the reviewed commit, and the last 10 messages in the thread.
+    - **Safety:** only owners, members and collaborators get answers, so others can't spend OpenAI credits. Bot comments are ignored, so it never answers itself. Model text can't @-mention people.
+    - **Logging:** replies are logged to `artifacts/pr_reviews/<repo>/pr-<n>.chat.json`; `SENTINALS_REVIEW_DRY_RUN=1` logs replies without posting.
+  - `pr_review.py`: dismissed findings are stored in `pr-<n>.dismissed.json`, are not posted again, are left out of the summary table, and are counted in its details.
+  - `api.py`: the webhook now also routes `issue_comment` and `pull_request_review_comment` events to the chat, after the same signature and installation checks.
+- **Files:** `src/demo_1/pr_chat.py` (new), `src/demo_1/pr_review.py`, `src/demo_1/api.py`
+- **Why:** Requested: be able to converse with the PR's security audit in the PR conversation.
+- **Setup needed (GitHub App settings):** subscribe to the "Issue comment" and "Pull request review comment" events (add Issues: read-only if "Issue comment" can't be selected), then accept the new permissions on the installation.
+- **Status:** in progress (uncommitted). Tested with signed webhooks against a dry-run API and a fake model; nothing posted on GitHub.

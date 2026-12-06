@@ -12,11 +12,14 @@ from functools import lru_cache
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from demo_1.commit_graph import RepoNotFound, build_commit_graph
 from demo_1.github_app import GitHubApp, GitHubAppError
 from demo_1.llm import LLM, LLMError
+from demo_1.pr_chat import CHAT_EVENTS
+from demo_1.pr_chat import handle_event as handle_chat_event
 from demo_1.pr_review import REVIEW_ACTIONS, dry_run_forced, pr_reviews
 from demo_1.security_audit import AuditBusy, audits, valid_name
 
@@ -232,7 +235,11 @@ def pr_review_status(owner: str, repo: str, number: int) -> dict | None:
 
 @app.post("/api/webhooks/github", status_code=202)
 async def github_webhook(request: Request) -> dict:
-    """GitHub App webhook (forwarded by smee). Reviews PRs when they are opened or pushed to."""
+    """GitHub App webhook (forwarded by smee).
+
+    pull_request: review the PR when it is opened or pushed to.
+    issue_comment / pull_request_review_comment: answer chat messages to the bot.
+    """
     secret = os.getenv("GITHUB_WEBHOOK_SECRET")
     if not secret:
         raise HTTPException(status_code=500, detail="GITHUB_WEBHOOK_SECRET is not set in .env")
@@ -244,18 +251,21 @@ async def github_webhook(request: Request) -> dict:
     event = request.headers.get("x-github-event", "")
     if event == "ping":
         return {"ok": True}
-    if event != "pull_request":
+    if event != "pull_request" and event not in CHAT_EVENTS:
         return {"ignored": f"event {event}"}
     payload = json.loads(body)
+    gh = _gh()
+    if str((payload.get("installation") or {}).get("id")) != str(gh.installation_id):
+        return {"ignored": "another installation"}
+    if event in CHAT_EVENTS:
+        return await run_in_threadpool(handle_chat_event, gh, event, payload)
+
     action = payload.get("action")
     pr = payload.get("pull_request") or {}
     if action not in REVIEW_ACTIONS:
         return {"ignored": f"action {action}"}
     if pr.get("draft") or pr.get("state") != "open":
         return {"ignored": "draft or closed pull request"}
-    gh = _gh()
-    if str((payload.get("installation") or {}).get("id")) != str(gh.installation_id):
-        return {"ignored": "another installation"}
     try:
         llm = LLM()
     except LLMError as exc:
