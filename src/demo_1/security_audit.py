@@ -188,7 +188,7 @@ MANIFESTS = {
 SENSITIVE_EXT = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc"}
 SENSITIVE_NAMES = {
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json", ".npmrc", ".pypirc",
-    ".htpasswd", ".netrc", ".git-credentials", "secrets.json", "secrets.yml", "secrets.yaml",
+    ".htpasswd", ".netrc", ".git-credentials", "secrets.json", "secrets.yml", "secrets.yaml",  # ggignore (file names, not secrets)
 }
 ENV_TEMPLATES = {"example", "sample", "template", "dist", "defaults"}
 

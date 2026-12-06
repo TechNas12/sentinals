@@ -95,3 +95,9 @@ Entry format:
 - **Why:** Requested: be able to converse with the PR's security audit in the PR conversation.
 - **Setup needed (GitHub App settings):** subscribe to the "Issue comment" and "Pull request review comment" events (add Issues: read-only if "Issue comment" can't be selected), then accept the new permissions on the installation.
 - **Status:** committed in `247dee0` (pushed to PR #1). Tested with signed webhooks against a dry-run API and a fake model; nothing posted on GitHub.
+
+### 2026-12-06 — Silenced GitGuardian false positive
+- **What:** GitGuardian flagged a "Generic Password" (incident 42774720) on line 191 of `security_audit.py` in commit `f7722bc`. That line is the list of sensitive filenames the audit skips (`.htpasswd`, `.netrc`, ...), not a secret, and a scan of the PR diff found no real secrets. Added a `# ggignore` comment to that line so future GitGuardian scans skip it. The existing incident still needs to be marked as a false positive in the GitGuardian dashboard.
+- **Files:** `src/demo_1/security_audit.py`
+- **Why:** Requested after GitGuardian commented on PR #1.
+- **Status:** in progress (uncommitted)
