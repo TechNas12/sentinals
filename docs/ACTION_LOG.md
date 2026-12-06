@@ -44,13 +44,13 @@ Entry format:
   - Repo page: new "Languages" and "Commit graph" cards; the commit graph streams in behind a Suspense skeleton.
 - **Files:** `src/demo_1/api.py`, `src/demo_1/commit_graph.py` (new), `dashboard/src/lib/api.ts`, `dashboard/src/lib/gitGraph.ts` (new), `dashboard/src/lib/languageColors.ts` (new), `dashboard/src/components/GitGraph.tsx` (new), `dashboard/src/components/LanguageBar.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/page.tsx`
 - **Why:** Show a repo's language breakdown and branch/commit history in the dashboard.
-- **Status:** in progress (uncommitted)
+- **Status:** committed in `f7722bc`
 
 ### 2026-12-06 — Action log started
 - **What:** Created this log, back-filled the history above, and added a `CLAUDE.md` rule so every future change is appended here.
 - **Files:** `docs/ACTION_LOG.md` (new), `CLAUDE.md` (new)
 - **Why:** Requested: keep a record of every action taken on the project.
-- **Status:** done (uncommitted)
+- **Status:** committed in `f7722bc`
 
 ### 2026-12-06 — AI security audit for repos the GitHub App can access
 - **What:**
@@ -61,4 +61,10 @@ Entry format:
   - Dependency: `openai` added to `pyproject.toml`.
 - **Files:** `src/demo_1/security_audit.py` (new), `src/demo_1/llm.py` (new), `src/demo_1/github_app.py`, `src/demo_1/api.py`, `pyproject.toml`, `dashboard/src/lib/api.ts`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/security/actions.ts` (new), `dashboard/src/components/AuditControls.tsx` (new), `dashboard/src/app/repos/[owner]/[repo]/page.tsx`, `dashboard/src/components/RepoNav.tsx`
 - **Why:** Requested: a security audit (threats, vulnerabilities, attack paths) of the repositories available to the GitHub App, using an AI threat model and triage.
-- **Status:** done (uncommitted). Tested end to end against a fake OpenAI-compatible server; not yet run against real OpenAI, because `OPENAI_API_KEY` is empty in `.env`.
+- **Status:** committed in `f7722bc` (branch `feat/security-audit`). Tested end to end against a fake OpenAI-compatible server; not yet run against real OpenAI, because `OPENAI_API_KEY` is empty in `.env`.
+
+### 2026-12-06 — Committed on a new branch
+- **What:** Created branch `feat/security-audit` from `main` and committed the language bar / commit graph work, the action log and the AI security audit in one commit (they share `api.py`, `api.ts` and the repo page). Updated the statuses above with the sha.
+- **Files:** all files listed in the three entries above; `docs/ACTION_LOG.md`
+- **Why:** Requested: commit the changes on a new branch.
+- **Status:** committed in `f7722bc`; this log update committed separately on the same branch
