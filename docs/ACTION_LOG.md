@@ -94,4 +94,4 @@ Entry format:
 - **Files:** `src/demo_1/pr_chat.py` (new), `src/demo_1/pr_review.py`, `src/demo_1/api.py`
 - **Why:** Requested: be able to converse with the PR's security audit in the PR conversation.
 - **Setup needed (GitHub App settings):** subscribe to the "Issue comment" and "Pull request review comment" events (add Issues: read-only if "Issue comment" can't be selected), then accept the new permissions on the installation.
-- **Status:** in progress (uncommitted). Tested with signed webhooks against a dry-run API and a fake model; nothing posted on GitHub.
+- **Status:** committed in `247dee0` (pushed to PR #1). Tested with signed webhooks against a dry-run API and a fake model; nothing posted on GitHub.
