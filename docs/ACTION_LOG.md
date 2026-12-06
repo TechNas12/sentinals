@@ -100,4 +100,4 @@ Entry format:
 - **What:** GitGuardian flagged a "Generic Password" (incident 42774720) on line 191 of `security_audit.py` in commit `f7722bc`. That line is the list of sensitive filenames the audit skips (`.htpasswd`, `.netrc`, ...), not a secret, and a scan of the PR diff found no real secrets. Added a `# ggignore` comment to that line so future GitGuardian scans skip it. The existing incident still needs to be marked as a false positive in the GitGuardian dashboard.
 - **Files:** `src/demo_1/security_audit.py`
 - **Why:** Requested after GitGuardian commented on PR #1.
-- **Status:** in progress (uncommitted)
+- **Status:** committed in `7c7aedb` (pushed to PR #1)
