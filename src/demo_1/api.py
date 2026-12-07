@@ -22,6 +22,7 @@ from demo_1.llm import LLM, LLMError
 from demo_1.pr_chat import CHAT_EVENTS
 from demo_1.pr_chat import handle_event as handle_chat_event
 from demo_1.pr_review import REVIEW_ACTIONS, dry_run_forced, pr_reviews
+from demo_1.pr_trigger import auto_review_enabled, on_pull_request
 from demo_1.security_audit import AuditBusy, audits, valid_name
 
 APP_SLUG = "sentinals-technas12"
@@ -241,8 +242,10 @@ def pr_review_status(owner: str, repo: str, number: int) -> dict | None:
 async def github_webhook(request: Request) -> dict:
     """GitHub App webhook (forwarded by smee).
 
-    pull_request: review the PR when it is opened or pushed to.
-    issue_comment / pull_request_review_comment: answer chat messages to the bot.
+    pull_request: offer a security audit on the PR (a checkbox in the Sentinals comment);
+        with SENTINALS_AUTO_REVIEW=1, review it right away instead.
+    issue_comment / pull_request_review_comment: the checkbox being ticked, and chat
+        messages to the bot.
     """
     secret = os.getenv("GITHUB_WEBHOOK_SECRET")
     if not secret:
@@ -270,6 +273,8 @@ async def github_webhook(request: Request) -> dict:
         return {"ignored": f"action {action}"}
     if pr.get("draft") or pr.get("state") != "open":
         return {"ignored": "draft or closed pull request"}
+    if not auto_review_enabled():
+        return await run_in_threadpool(on_pull_request, gh, payload, dry_run_forced())
     try:
         llm = LLM()
     except LLMError as exc:

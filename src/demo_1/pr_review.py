@@ -1,7 +1,9 @@
 """Security-only review of a pull request, posted on GitHub like a code-review bot.
 
-Triggered by the GitHub App's `pull_request` webhook (opened, reopened, synchronize,
-ready_for_review) or by hand through the API. For each run:
+Started on request: ticking the "Run security audit" checkbox in the Sentinals comment
+on the PR (see pr_trigger.py), mentioning `@sentinals review`, or by hand through the
+API. With SENTINALS_AUTO_REVIEW=1 every PR is reviewed when opened or pushed to. For
+each run:
   1. Read the PR's changed files and their diffs, and fetch each changed file at the
      PR head (nothing is cloned or executed). Sensitive files (.env, keys) are
      flagged without reading them.
@@ -60,6 +62,38 @@ SUMMARY_MARKER = "<!-- sentinals:security-summary -->"
 FP_MARKER = re.compile(r"<!-- sentinals:fp=([0-9a-f]{12}) -->")
 REVIEW_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 SEV_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵", "info": "⚪"}
+
+# The "button" in the Sentinals comment: a task-list checkbox. Ticking it edits the
+# comment, GitHub sends an issue_comment "edited" webhook, and pr_trigger starts a review.
+CTA_MARKER = "<!-- sentinals:run-audit -->"
+CTA_RE = re.compile(r"^- \[([ xX])\] " + re.escape(CTA_MARKER) + r".*$", re.M)
+STALE_MARKER = "<!-- sentinals:stale -->"
+
+
+def cta_line(label: str) -> str:
+    return f"- [ ] {CTA_MARKER} {label}"
+
+
+def cta_ticked(body: str) -> bool:
+    m = CTA_RE.search(body or "")
+    return bool(m and m.group(1) in "xX")
+
+
+def stale_line(old_sha: str, new_sha: str) -> str:
+    return (
+        f"{STALE_MARKER}⚠️ **New commits since the last audit** (`{old_sha[:7]}` → `{new_sha[:7]}`). "
+        "Tick the box below to audit the latest push."
+    )
+
+
+def find_summary_comment(gh: GitHubApp, owner: str, repo: str, number: int) -> dict | None:
+    """The Sentinals comment on the PR (welcome → progress → results), if posted."""
+    bot = f"{gh.app_slug()}[bot]"
+    found = None
+    for c in _paginate(gh, f"/repos/{owner}/{repo}/issues/{number}/comments"):
+        if c.get("user", {}).get("login") == bot and SUMMARY_MARKER in (c.get("body") or ""):
+            found = c
+    return found
 
 
 def dry_run_forced() -> bool:
@@ -443,7 +477,9 @@ def comment_body(f: dict) -> str:
     return "\n".join(lines)
 
 
-def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) -> str:
+def summary_body(
+    result: dict, run: dict, new_count: int, dismissed: int = 0, current_sha: str | None = None
+) -> str:
     pr = result["pr"]
     sha7 = pr["head_sha"][:7]
     findings = result["findings"]
@@ -455,6 +491,11 @@ def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) ->
         SUMMARY_MARKER,
         "## 🔒 Sentinals security review",
         "",
+    ]
+    # Commits pushed while the review ran: say so, and offer a new run.
+    if current_sha and current_sha != pr["head_sha"]:
+        out += [stale_line(pr["head_sha"], current_sha), ""]
+    out += [
         f"**Overall risk:** {SEV_ICON[risk]} {risk.capitalize()} · "
         f"**{len(in_pr)} finding{'s' if len(in_pr) != 1 else ''}** in the changed code · "
         f"reviewed {len(cov['files_reviewed'])} of {cov['files_changed']} changed files at `{sha7}`"
@@ -514,12 +555,17 @@ def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) ->
         out.append(f"- Dismissed by reviewers: {dismissed}")
     if skipped:
         out.append("- Skipped: " + ", ".join(f"`{s['path']}` ({s['reason']})" for s in skipped[:40]))
+    stale = bool(current_sha and current_sha != pr["head_sha"])
     out += [
         "",
         "</details>",
         "",
+        cta_line(
+            "🔒 **Run security audit** on the latest push" if stale else "🔁 **Re-run security audit**"
+        ),
+        "",
         f"<sub>AI-generated; every finding is checked against the code at `{sha7}`. "
-        "Updated on every push. Security issues only.</sub>",
+        "Tick the box to review again after new pushes. Security issues only.</sub>",
     ]
     return "\n".join(out)
 
@@ -565,11 +611,10 @@ def post_review(gh: GitHubApp, owner: str, repo: str, result: dict, run: dict, d
             "comments": comments,
         }
 
-    summary = summary_body(result, run, total_new, hidden)
-    existing = None
-    for c in _paginate(gh, f"/repos/{owner}/{repo}/issues/{number}/comments"):
-        if c.get("user", {}).get("login") == bot and SUMMARY_MARKER in (c.get("body") or ""):
-            existing = c
+    current = gh.get(f"/repos/{owner}/{repo}/pulls/{number}")
+    current_sha = current.json()["head"]["sha"] if current.status_code == 200 else None
+    summary = summary_body(result, run, total_new, hidden, current_sha)
+    existing = find_summary_comment(gh, owner, repo, number)
     out = {
         "dry_run": dry_run,
         "already_posted": len(posted_fps),
@@ -677,7 +722,9 @@ def progress_body(run: dict) -> str:
         SUMMARY_MARKER,
         "## 🔒 Sentinals security review",
         "",
-        f"⏳ **Review in progress**{f' for `{sha}`' if sha else ''}: {_md(run.get('step') or '')}…",
+        f"⏳ **Review in progress**{f' for `{sha}`' if sha else ''}"
+        + (f", requested by **{_md(run['requested_by'])}**" if run.get("requested_by") else "")
+        + f": {_md(run.get('step') or '')}…",
         "",
         rail,
         "",
@@ -731,10 +778,8 @@ class LiveComment:
             return
         if not self.looked_up:
             self.looked_up = True
-            bot = f"{self.gh.app_slug()}[bot]"
-            for c in _paginate(self.gh, f"{self._base()}/{self.run['number']}/comments"):
-                if c.get("user", {}).get("login") == bot and SUMMARY_MARKER in (c.get("body") or ""):
-                    self.comment_id = c["id"]
+            found = find_summary_comment(self.gh, self.run["owner"], self.run["repo"], self.run["number"])
+            self.comment_id = found["id"] if found else None
         if self.comment_id:
             self.gh.request("PATCH", f"{self._base()}/comments/{self.comment_id}", json={"body": body})
         else:
@@ -755,7 +800,8 @@ class LiveComment:
             self._send(
                 f"{SUMMARY_MARKER}\n## 🔒 Sentinals security review\n\n"
                 f"⚠️ **The review failed:** {_md(self.run.get('error') or 'unknown error')}\n\n"
-                f"Mention `@{self.gh.app_slug()} review` to try again."
+                + cta_line("🔁 **Try again**")
+                + f"\n\n<sub>Or mention `@{self.gh.app_slug()} review`.</sub>"
             )
         except Exception:
             pass
@@ -777,7 +823,14 @@ class PRReviewManager:
         tmp.write_text(json.dumps(run, indent=1), encoding="utf-8")
         tmp.replace(path)
 
-    def start(self, gh: GitHubApp, llm: LLMLike, owner: str, repo: str, number: int, dry_run: bool) -> dict:
+    def is_running(self, owner: str, repo: str, number: int) -> bool:
+        with self._lock:
+            return self._key(owner, repo, number) in self._active
+
+    def start(
+        self, gh: GitHubApp, llm: LLMLike, owner: str, repo: str, number: int, dry_run: bool,
+        requested_by: str | None = None,
+    ) -> dict:
         key = self._key(owner, repo, number)
         with self._lock:
             active = self._active.get(key)
@@ -791,6 +844,7 @@ class PRReviewManager:
                 "status": "running",
                 "step": "Queued",
                 "rerun": False,
+                "requested_by": requested_by,
                 "dry_run": dry_run,
                 "model": llm.model,
                 "started_at": now_iso(),
