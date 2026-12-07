@@ -546,7 +546,107 @@ def apply_triage(
 # The audit itself
 # --------------------------------------------------------------------------- #
 
-Progress = Callable[[str], None]
+PHASES = ["download", "select", "threat_model", "review", "verify", "triage"]
+LOG_LIMIT = 40
+
+
+def plural(n: int, word: str, many: str | None = None) -> str:
+    return f"{n} {word if n == 1 else (many or word + 's')}"
+
+
+def _short(path: str) -> str:
+    parts = path.split("/")
+    return path if len(parts) <= 3 else ".../" + "/".join(parts[-2:])
+
+
+class Progress:
+    """Live, semi-verbose progress of a run, stored on `run["live"]`.
+
+    Every update builds new objects and swaps them in (copy-on-write), so the API
+    thread can serialize `run` at any moment while the worker thread updates it.
+    Calling the object with a string just sets the step text.
+    """
+
+    def __init__(self, run: dict, on_change: Callable[[dict], None] | None = None) -> None:
+        self.run = run
+        self.on_change = on_change
+        run["live"] = {
+            "phase": None,
+            "phases": PHASES,
+            "files": [],
+            "batch": 0,
+            "batches": 0,
+            "potential_issues": 0,
+            "threat": None,
+            "log": [],
+        }
+
+    def _set(self, notify: bool = False, **changes) -> None:
+        self.run["live"] = {**self.run["live"], **changes}
+        if notify and self.on_change:
+            try:
+                self.on_change(self.run)
+            except Exception:  # progress reporting must never break the run
+                pass
+
+    def __call__(self, step: str) -> None:
+        self.run["step"] = step
+
+    def log(self, text: str) -> None:
+        entry = {"at": now_iso(), "text": text}
+        self._set(log=(self.run["live"]["log"] + [entry])[-LOG_LIMIT:])
+
+    def phase(self, key: str, step: str, note: str | None = None) -> None:
+        self.run["step"] = step
+        self._set(notify=True, phase=key)
+        self.log(note or step)
+
+    def set_files(self, paths: list[str]) -> None:
+        self._set(files=[{"path": p, "state": "queued", "issues": 0} for p in paths])
+
+    def scanning(self, paths: list[str], batch: int, batches: int, verb: str = "Reviewing") -> None:
+        wanted = set(paths)
+        files = [{**f, "state": "scanning"} if f["path"] in wanted else f for f in self.run["live"]["files"]]
+        self.run["step"] = f"{verb} files ({batch}/{batches})"
+        self._set(notify=True, files=files, batch=batch, batches=batches)
+        names = ", ".join(_short(p) for p in paths[:4]) + (f" and {len(paths) - 4} more" if len(paths) > 4 else "")
+        self.log(f"Scanning {names} (batch {batch} of {batches})")
+
+    def scanned(self, paths: list[str], issues: dict[str, int]) -> None:
+        done = set(paths)
+        files = [
+            {**f, "state": "done", "issues": issues.get(f["path"], 0)} if f["path"] in done else f
+            for f in self.run["live"]["files"]
+        ]
+        found = sum(issues.get(p, 0) for p in paths)
+        self._set(files=files, potential_issues=self.run["live"]["potential_issues"] + found)
+        for p in paths:
+            if issues.get(p):
+                n = issues[p]
+                self.log(f"{_short(p)}: {n} possible issue{'s' if n != 1 else ''} to verify")
+        if not found:
+            self.log("Nothing suspicious in this batch")
+
+    def threat_model(self, model: "ThreatModel") -> None:
+        self._set(
+            threat={
+                "summary": model.summary,
+                "entry_points": [e.name for e in model.entry_points][:8],
+                "assets": model.assets[:8],
+                "threats": len(model.threats),
+            }
+        )
+        self.log(
+            f"Mapped the attack surface: {plural(len(model.entry_points), 'entry point')}, "
+            f"{plural(len(model.trust_boundaries), 'trust boundary', 'trust boundaries')}, {plural(len(model.threats), 'threat')}"
+        )
+
+
+def _issues_by_file(findings: list["RawFinding"]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[f.file] = counts.get(f.file, 0) + 1
+    return counts
 
 
 def _batches(paths: list[str], files: dict[str, str]) -> list[list[str]]:
@@ -591,24 +691,38 @@ def _local_findings(sensitive: list[str]) -> list[dict]:
 
 def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) -> dict:
     """Run passes A-C over a downloaded snapshot. Returns the result part of a run."""
-    progress("Selecting files")
+    progress.phase("select", "Picking files", f"Unpacking the snapshot ({len(tarball) // 1024} KB) in memory")
     files, all_paths, skipped, sensitive = read_snapshot(tarball)
     chosen, over_budget = select_files(files)
     skipped += over_budget
+    progress.set_files(chosen)
+    progress.log(
+        f"Picked {len(chosen)} of {len(all_paths)} files to review "
+        f"({sum(len(files[p]) for p in chosen) // 1000} KB); skipped {len(skipped)}"
+    )
+    if sensitive:
+        progress.log(
+            f"Flagged {len(sensitive)} sensitive file{'s' if len(sensitive) != 1 else ''} "
+            f"without reading {'them' if len(sensitive) != 1 else 'it'}: " + ", ".join(sensitive[:5])
+        )
 
     if not chosen and not sensitive:
         raise AuditError("No reviewable source files were found in this repository.")
 
-    progress("Building the threat model")
+    progress.phase("threat_model", "Building the threat model", "Mapping entry points, assets and trust boundaries")
     model = llm.parse(SYSTEM, _threat_model_prompt(repo, all_paths, files, chosen), ThreatModel)
+    progress.threat_model(model)
 
     raw: list[RawFinding] = []
     batches = _batches(chosen, files)
+    progress.phase("review", "Reviewing files", f"Reviewing {plural(len(chosen), 'file')} in {plural(len(batches), 'batch', 'batches')}")
     for i, batch in enumerate(batches, 1):
-        progress(f"Reviewing files ({i}/{len(batches)})")
-        raw += llm.parse(SYSTEM, _review_prompt(repo, model, batch, files), ReviewResult).findings
+        progress.scanning(batch, i, len(batches))
+        found = llm.parse(SYSTEM, _review_prompt(repo, model, batch, files), ReviewResult).findings
+        raw += found
+        progress.scanned(batch, _issues_by_file(found))
 
-    progress("Verifying evidence")
+    progress.phase("verify", "Verifying evidence", f"Checking {len(raw)} quotes against the code")
     verified: list[dict] = []
     unverified = 0
     for f in raw:
@@ -629,6 +743,10 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
                 "source": "llm",
             }
         )
+    progress.log(
+        f"Verified {len(raw) - unverified} of {len(raw)}"
+        + (f"; dropped {unverified} that didn't match the code" if unverified else "")
+    )
     verified += _local_findings(sensitive)
     for i, f in enumerate(verified, 1):
         f["id"] = f"F{i}"
@@ -636,11 +754,17 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
     triaged_out = duplicates = 0
     attack_chains: list[dict] = []
     if verified:
-        progress("Triaging findings")
+        progress.phase("triage", "Triaging findings", f"Ranking {len(verified)} findings and looking for attack chains")
         context = f"Threat model summary: {model.summary}\nAssets: {json.dumps(model.assets)}"
         triage = llm.parse(SYSTEM, triage_prompt(repo, context, verified), TriageResult)
         findings, attack_chains, triaged_out, duplicates = apply_triage(verified, triage)
         overall_risk, summary = triage.overall_risk, triage.summary
+        progress.log(
+            f"Kept {len(findings)}"
+            + (f", dropped {plural(triaged_out, 'false positive')}" if triaged_out else "")
+            + (f", merged {plural(duplicates, 'duplicate')}" if duplicates else "")
+            + (f"; {plural(len(attack_chains), 'attack chain')}" if attack_chains else "")
+        )
     else:
         findings = []
         overall_risk, summary = "info", "No verified security findings. " + model.summary
@@ -731,21 +855,21 @@ class AuditManager:
         return run
 
     def _work(self, gh: GitHubApp, llm: LLMLike, run: dict) -> None:
-        def progress(step: str) -> None:
-            run["step"] = step
-
+        progress = Progress(run)
         try:
-            progress("Downloading the repository")
+            progress.phase("download", "Downloading the repository", f"Looking up {run['full_name']}@{run['default_branch']}")
             resp = gh.get(f"/repos/{run['owner']}/{run['repo']}/commits/{run['default_branch']}")
             if resp.status_code == 409:
                 raise AuditError("The repository is empty.")
             if resp.status_code >= 400:
                 raise AuditError(f"Could not read the default branch (GitHub {resp.status_code}).")
             run["commit_sha"] = resp.json()["sha"]
+            progress.log(f"Downloading a snapshot of commit {run['commit_sha'][:7]}")
             tarball = gh.download_tarball(run["owner"], run["repo"], run["commit_sha"], MAX_TARBALL_BYTES)
             run["result"] = audit_snapshot(llm, run["full_name"], tarball, progress)
             run["status"] = "done"
             run["step"] = "Done"
+            progress.log(f"Done: {len(run['result']['findings'])} findings")
         except Exception as exc:  # report every failure on the run instead of losing it
             run["status"] = "failed"
             run["error"] = str(exc) if isinstance(exc, (AuditError, GitHubAppError)) else f"{type(exc).__name__}: {exc}"

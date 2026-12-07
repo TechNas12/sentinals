@@ -101,3 +101,50 @@ Entry format:
 - **Files:** `src/demo_1/security_audit.py`
 - **Why:** Requested after GitGuardian commented on PR #1.
 - **Status:** committed in `7c7aedb` (pushed to PR #1)
+
+### 2026-12-07 — Live audit progress and AI-agent fix prompts (CodeRabbit-style)
+- **What:**
+  - **Semi-verbose progress (backend):** new `Progress` tracker in `security_audit.py`. While an audit or PR review runs, `run["live"]` holds:
+    - the current phase (download, pick files, threat model, review, verify, triage);
+    - every selected file with its state (queued, scanning, done) and how many possible issues it raised;
+    - the running count of possible issues and a short threat-model summary;
+    - an activity log (last 40 lines), e.g. "Scanning api.py, github_app.py (batch 1 of 5)", "api.py: 2 possible issues to verify", "Verified 9 of 11; dropped 2…".
+  - **Live view on the Security page (dashboard):** new `AuditLive` component polls the new route `/api/audit/[owner]/[repo]` every 1.2 s. It shows:
+    - a progress bar, the current step, % done and an elapsed timer;
+    - a 6-step rail with the current step pulsing;
+    - a file list where the batch being scanned gets a moving scan beam and auto-scrolls into view, and finished files show "N to verify" or "clean";
+    - an issues-so-far counter, the threat summary and entry points as soon as they exist, and the activity feed.
+    - Animations respect `prefers-reduced-motion`. When the run ends the page refreshes into the report. `AuditControls` is now just the Run button.
+  - **Live progress on PRs:** the PR summary comment is created at the start of a review and updated while it runs (phase rail, file table, activity), throttled to one edit per 4 s unless the phase changes. It turns into the results when done.
+  - **AI-agent prompts:** new `fix_prompts.py` builds a prompt per finding (location, problem, the quoted code, how to fix, guardrails) and one combined prompt for all findings, most severe first.
+    - **Dashboard:** each finding gets a collapsible "Prompt for AI agent" with a Copy button, and the findings header has "Copy prompt to fix all" plus a collapsible combined prompt.
+    - **PRs:** each inline comment gets a "🤖 Prompt for AI agents" block, and the summary gets a combined prompt for findings in the PR and one for findings outside the changed lines.
+    - **Audit API:** `GET /api/repos/{o}/{r}/audit` adds `agent_prompt` / `agent_prompt_all`, so older saved audits get prompts too.
+- **Files:** `src/demo_1/fix_prompts.py` (new), `src/demo_1/security_audit.py`, `src/demo_1/pr_review.py`, `src/demo_1/api.py`, `dashboard/src/components/AuditLive.tsx` (new), `dashboard/src/components/CopyButton.tsx` (new), `dashboard/src/app/api/audit/[owner]/[repo]/route.ts` (new), `dashboard/src/components/AuditControls.tsx`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx`, `dashboard/src/lib/api.ts`, `dashboard/src/app/globals.css`
+- **Why:** Requested: make the audit semi-verbose (show which file is being scanned) with engaging animation while waiting, and give a combined prompt plus per-issue prompts for an AI coding agent, like CodeRabbit.
+- **Status:** committed in `4f47504` (pushed to PR #1). Verified with a fake OpenAI server: a full audit run in a production build of the dashboard, plus a dry-run PR review on PR #1 (nothing posted). tsc and eslint clean; offline tests pass.
+
+## 2026-12-07
+
+### 2026-12-07 — Click-to-run security audit on PRs (CodeRabbit-style checkbox)
+- **What:**
+  - PRs are no longer reviewed automatically. When a PR is opened, reopened or marked ready (or first pushed to with no Sentinals comment yet), the app posts one comment in the Conversation tab offering an audit, with a task-list checkbox `- [ ] Run security audit on this pull request` as the button.
+  - Ticking the box edits the comment; GitHub sends an `issue_comment` `edited` webhook and the new `pr_trigger.handle_checkbox_edit` starts the existing PR review. It only reacts when the Sentinals bot comment's box goes from unticked to ticked, ignores bot edits (including its own progress updates), and checks the person has write access (`/collaborators/{user}/permission`); otherwise it unticks the box again.
+  - The same comment then shows "Starting… requested by X", the live progress, and finally the results, which end with an unticked "Re-run security audit" box. A failed run shows a "Try again" box.
+  - New pushes after a review: the comment gets a "New commits since the last audit (`old` → `new`)" banner and the box is unticked again; nothing runs until someone ticks it. Pushes during a run are noted in the finished summary the same way.
+  - `@sentinals review` still works and records who asked. `SENTINALS_AUTO_REVIEW=1` brings back the old automatic reviews.
+  - The repeated "find the Sentinals summary comment" lookup is now one helper, `find_summary_comment`.
+- **Files:** `src/demo_1/pr_trigger.py` (new), `src/demo_1/pr_review.py`, `src/demo_1/pr_chat.py`, `src/demo_1/api.py`, `.env.example`
+- **Why:** Requested: like CodeRabbit, the app should first post a message on the PR asking to run a security audit, start it when a button is clicked, and post the results in the PR conversation.
+- **Setup needed:** none. The app already has the Issue comment event and Pull requests write permission.
+- **Status:** committed in `7e878a3` (branch `feat/pr-audit-checkbox`). Offline tests with a fake GitHub client and signed webhooks through the API pass; tried live on TechNas12/dahotre-arts PR 16 (see the next entry).
+
+### 2026-12-07 — First live try of the click-to-run audit on PR 16 (TechNas12/dahotre-arts)
+- **What:** No Sentinals comment appeared on PR 16. GitHub had delivered the `pull_request opened` event to the smee.io channel, but the smee forwarder (`uv run python -m demo_1.smee`) wasn't running, so it never reached the local API. Started the forwarder in a terminal tab and had GitHub redeliver that event; the welcome comment with the "Run security audit" checkbox was then posted on PR 16.
+  - Also found that the GitHub App is subscribed only to `pull_request` events, so ticking the box can't reach the API yet.
+- **Files:** none (setup only)
+- **Why:** User reported that the app didn't show up on the trial PR next to CodeRabbit and Strix.
+- **Setup needed (GitHub App settings, by the user):** under Permissions add **Issues: Read-only**, subscribe to the **Issue comment** and **Pull request review comment** events, save, then accept the new permissions on the installation. Keep the smee forwarder running next to `sentinals-api`.
+- **Status:** done (setup only; the code it tested is in `7e878a3`).
+- **Update (same day):** the user ticked the box on PR 16, but no event arrived. The app's settings were still unchanged (events: `pull_request` only; permissions: contents read, metadata read, pull_requests write), so the Issues permission and comment events still need to be saved on the app and accepted on the installation.
+- **Update (same day, 10:21):** the user added Issues: Read-only and the Issue comment event to the app and accepted them on the installation. The bot unticked the old box, the user ticked it, and the review ran end to end: started by `issue_comment edited` (requested by TechNas12), live progress in the comment, then 5 findings (3 high, 2 medium) posted as inline comments plus the summary with a Re-run box (finished 10:22:25). 13 of 31 changed files were reviewed; the rest were skipped (over the review budget, or not code).

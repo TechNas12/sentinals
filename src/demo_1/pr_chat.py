@@ -37,6 +37,7 @@ from demo_1.pr_review import (
     post_review,
     pr_reviews,
 )
+from demo_1.pr_trigger import handle_checkbox_edit
 from demo_1.security_audit import SYSTEM
 
 log = logging.getLogger("sentinals.chat")
@@ -72,6 +73,8 @@ def _command(text: str) -> str:
 
 def handle_event(gh: GitHubApp, event: str, payload: dict) -> dict:
     """Decide quickly (inside the webhook request) whether to answer; answer in a thread."""
+    if event == "issue_comment" and payload.get("action") == "edited":
+        return handle_checkbox_edit(gh, payload, dry_run_forced())  # the "Run security audit" box
     if payload.get("action") != "created":
         return {"ignored": f"action {payload.get('action')}"}
     comment = payload["comment"]
@@ -205,7 +208,8 @@ def _answer(
 
 
 HELP = (
-    "I'm the Sentinals security reviewer. Mention me in this conversation, or reply to one of "
+    "I'm the Sentinals security reviewer. Tick the **Run security audit** box in my summary "
+    "comment to review this PR. Mention me in this conversation, or reply to one of "
     "my inline comments:\n\n"
     "- `review`: run a new security review of this PR\n"
     "- `ignore`: in the thread of one of my findings, dismiss it so it isn't raised again\n"
@@ -233,7 +237,7 @@ def respond(gh: GitHubApp, event: str, owner: str, repo: str, number: int, comme
         if command == "help":
             reply = HELP
         elif command == "review":
-            run = pr_reviews.start(gh, LLM(), owner, repo, number, dry_run)
+            run = pr_reviews.start(gh, LLM(), owner, repo, number, dry_run, requested_by=asker)
             reply = (
                 "A review is already running; I'll review the latest push as soon as it finishes."
                 if run.get("rerun")
