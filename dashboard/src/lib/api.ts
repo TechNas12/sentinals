@@ -73,6 +73,35 @@ export const getPulls = (owner: string, repo: string) =>
     `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
   );
 
+export type Language = { name: string; bytes: number; percent: number };
+
+export type GraphCommitInfo = {
+  sha: string;
+  parents: string[];
+  message: string; // first line only
+  author: string;
+  avatar_url: string | null;
+  date: string;
+  html_url: string;
+};
+
+export type CommitGraph = {
+  default_branch: string;
+  branches: { name: string; sha: string }[];
+  commits: GraphCommitInfo[]; // children before parents, newest first
+  truncated: boolean;
+};
+
+export const getLanguages = (owner: string, repo: string) =>
+  get<Language[]>(
+    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/languages`,
+  );
+
+export const getCommitGraph = (owner: string, repo: string) =>
+  get<CommitGraph>(
+    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit-graph`,
+  );
+
 export function formatDate(iso: string | null): string {
   if (!iso) return "—";
   return new Date(iso).toLocaleDateString("en-GB", {
@@ -80,4 +109,117 @@ export function formatDate(iso: string | null): string {
     month: "short",
     year: "numeric",
   });
+}
+
+// ---- Security audit ------------------------------------------------------
+
+export type Severity = "critical" | "high" | "medium" | "low" | "info";
+export type Level = "high" | "medium" | "low";
+
+export type ThreatModel = {
+  summary: string;
+  components: string[];
+  assets: string[];
+  entry_points: { name: string; kind: string; location: string; description: string }[];
+  trust_boundaries: { name: string; description: string }[];
+  threats: {
+    stride: string;
+    title: string;
+    boundary: string;
+    description: string;
+    likelihood: Level;
+    impact: Level;
+    mitigation: string;
+  }[];
+};
+
+export type Finding = {
+  id: string;
+  title: string;
+  cwe: string;
+  owasp: string;
+  severity: Severity;
+  confidence: Level;
+  file: string;
+  line_start: number | null;
+  line_end: number | null;
+  evidence: string;
+  explanation: string;
+  attack_scenario: string;
+  fix: string;
+  source: "llm" | "local";
+  triage_note?: string;
+  also_at?: { file: string; line_start: number | null; line_end: number | null }[];
+};
+
+export type AttackChain = { title: string; finding_ids: string[]; steps: string[]; impact: string };
+
+export type AuditResult = {
+  summary: string;
+  overall_risk: Severity;
+  counts: Record<Severity, number>;
+  threat_model: ThreatModel;
+  findings: Finding[];
+  attack_chains: AttackChain[];
+  dropped: { unverified: number; triaged_out: number; duplicates: number };
+  coverage: {
+    files_total: number;
+    files_reviewed: string[];
+    bytes_reviewed: number;
+    files_skipped: { path: string; reason: string }[];
+  };
+};
+
+export type AuditRun = {
+  id: string;
+  owner: string;
+  repo: string;
+  full_name: string;
+  html_url: string;
+  private: boolean;
+  default_branch: string;
+  commit_sha: string | null;
+  model: string;
+  status: "running" | "done" | "failed";
+  step: string;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+  usage: { prompt_tokens: number; completion_tokens: number; calls: number };
+  result: AuditResult | null;
+};
+
+export type AuditSummary = Pick<
+  AuditRun,
+  "id" | "status" | "started_at" | "finished_at" | "commit_sha" | "model"
+> & { overall_risk: Severity | null; counts: Record<Severity, number> | null };
+
+const repoPath = (owner: string, repo: string) =>
+  `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+export const getAudit = (owner: string, repo: string) =>
+  get<AuditRun | null>(`${repoPath(owner, repo)}/audit`);
+
+export const getAudits = (owner: string, repo: string) =>
+  get<AuditSummary[]>(`${repoPath(owner, repo)}/audits`);
+
+export async function startAudit(owner: string, repo: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${repoPath(owner, repo)}/audit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+  } catch {
+    throw new ApiError(`Can't reach the Sentinals API at ${API_URL}.`, 0);
+  }
+  if (!res.ok) {
+    let detail = `API error ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {}
+    throw new ApiError(detail, res.status);
+  }
 }
