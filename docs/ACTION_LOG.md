@@ -137,7 +137,7 @@ Entry format:
 - **Files:** `src/demo_1/pr_trigger.py` (new), `src/demo_1/pr_review.py`, `src/demo_1/pr_chat.py`, `src/demo_1/api.py`, `.env.example`
 - **Why:** Requested: like CodeRabbit, the app should first post a message on the PR asking to run a security audit, start it when a button is clicked, and post the results in the PR conversation.
 - **Setup needed:** none. The app already has the Issue comment event and Pull requests write permission.
-- **Status:** done (uncommitted). Offline tests with a fake GitHub client and signed webhooks through the API pass; not yet tried on a real PR.
+- **Status:** committed in `7e878a3` (branch `feat/pr-audit-checkbox`). Offline tests with a fake GitHub client and signed webhooks through the API pass; tried live on TechNas12/dahotre-arts PR 16 (see the next entry).
 
 ### 2026-12-07 — First live try of the click-to-run audit on PR 16 (TechNas12/dahotre-arts)
 - **What:** No Sentinals comment appeared on PR 16. GitHub had delivered the `pull_request opened` event to the smee.io channel, but the smee forwarder (`uv run python -m demo_1.smee`) wasn't running, so it never reached the local API. Started the forwarder in a terminal tab and had GitHub redeliver that event; the welcome comment with the "Run security audit" checkbox was then posted on PR 16.
@@ -145,6 +145,6 @@ Entry format:
 - **Files:** none (setup only)
 - **Why:** User reported that the app didn't show up on the trial PR next to CodeRabbit and Strix.
 - **Setup needed (GitHub App settings, by the user):** under Permissions add **Issues: Read-only**, subscribe to the **Issue comment** and **Pull request review comment** events, save, then accept the new permissions on the installation. Keep the smee forwarder running next to `sentinals-api`.
-- **Status:** done (welcome comment live on PR 16); the checkbox needs the event subscription above.
+- **Status:** done (setup only; the code it tested is in `7e878a3`).
 - **Update (same day):** the user ticked the box on PR 16, but no event arrived. The app's settings were still unchanged (events: `pull_request` only; permissions: contents read, metadata read, pull_requests write), so the Issues permission and comment events still need to be saved on the app and accepted on the installation.
 - **Update (same day, 10:21):** the user added Issues: Read-only and the Issue comment event to the app and accepted them on the installation. The bot unticked the old box, the user ticked it, and the review ran end to end: started by `issue_comment edited` (requested by TechNas12), live progress in the comment, then 5 findings (3 high, 2 medium) posted as inline comments plus the summary with a Re-run box (finished 10:22:25). 13 of 31 changed files were reviewed; the rest were skipped (over the review budget, or not code).
