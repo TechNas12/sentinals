@@ -148,6 +148,7 @@ export type Finding = {
   attack_scenario: string;
   fix: string;
   source: "llm" | "local";
+  agent_prompt?: string;
   triage_note?: string;
   also_at?: { file: string; line_start: number | null; line_end: number | null }[];
 };
@@ -162,12 +163,32 @@ export type AuditResult = {
   findings: Finding[];
   attack_chains: AttackChain[];
   dropped: { unverified: number; triaged_out: number; duplicates: number };
+  agent_prompt_all?: string | null;
   coverage: {
     files_total: number;
     files_reviewed: string[];
     bytes_reviewed: number;
     files_skipped: { path: string; reason: string }[];
   };
+};
+
+export type AuditPhase = "download" | "select" | "threat_model" | "review" | "verify" | "triage";
+
+/** Live progress of a running audit, updated by the backend as it works. */
+export type AuditLive = {
+  phase: AuditPhase | null;
+  phases: AuditPhase[];
+  files: { path: string; state: "queued" | "scanning" | "done"; issues: number }[];
+  batch: number;
+  batches: number;
+  potential_issues: number;
+  threat: { summary: string; entry_points: string[]; assets: string[]; threats: number } | null;
+  log: { at: string; text: string }[];
+};
+
+/** What the live view polls for while an audit runs. */
+export type AuditStatus = Pick<AuditRun, "status" | "step" | "started_at" | "error"> & {
+  live: AuditLive | null;
 };
 
 export type AuditRun = {
@@ -187,6 +208,7 @@ export type AuditRun = {
   error: string | null;
   usage: { prompt_tokens: number; completion_tokens: number; calls: number };
   result: AuditResult | null;
+  live?: AuditLive | null;
 };
 
 export type AuditSummary = Pick<

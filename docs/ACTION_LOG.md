@@ -101,3 +101,25 @@ Entry format:
 - **Files:** `src/demo_1/security_audit.py`
 - **Why:** Requested after GitGuardian commented on PR #1.
 - **Status:** committed in `7c7aedb` (pushed to PR #1)
+
+### 2026-12-07 — Live audit progress and AI-agent fix prompts (CodeRabbit-style)
+- **What:**
+  - **Semi-verbose progress (backend):** new `Progress` tracker in `security_audit.py`. While an audit or PR review runs, `run["live"]` holds:
+    - the current phase (download, pick files, threat model, review, verify, triage);
+    - every selected file with its state (queued, scanning, done) and how many possible issues it raised;
+    - the running count of possible issues and a short threat-model summary;
+    - an activity log (last 40 lines), e.g. "Scanning api.py, github_app.py (batch 1 of 5)", "api.py: 2 possible issues to verify", "Verified 9 of 11; dropped 2…".
+  - **Live view on the Security page (dashboard):** new `AuditLive` component polls the new route `/api/audit/[owner]/[repo]` every 1.2 s. It shows:
+    - a progress bar, the current step, % done and an elapsed timer;
+    - a 6-step rail with the current step pulsing;
+    - a file list where the batch being scanned gets a moving scan beam and auto-scrolls into view, and finished files show "N to verify" or "clean";
+    - an issues-so-far counter, the threat summary and entry points as soon as they exist, and the activity feed.
+    - Animations respect `prefers-reduced-motion`. When the run ends the page refreshes into the report. `AuditControls` is now just the Run button.
+  - **Live progress on PRs:** the PR summary comment is created at the start of a review and updated while it runs (phase rail, file table, activity), throttled to one edit per 4 s unless the phase changes. It turns into the results when done.
+  - **AI-agent prompts:** new `fix_prompts.py` builds a prompt per finding (location, problem, the quoted code, how to fix, guardrails) and one combined prompt for all findings, most severe first.
+    - **Dashboard:** each finding gets a collapsible "Prompt for AI agent" with a Copy button, and the findings header has "Copy prompt to fix all" plus a collapsible combined prompt.
+    - **PRs:** each inline comment gets a "🤖 Prompt for AI agents" block, and the summary gets a combined prompt for findings in the PR and one for findings outside the changed lines.
+    - **Audit API:** `GET /api/repos/{o}/{r}/audit` adds `agent_prompt` / `agent_prompt_all`, so older saved audits get prompts too.
+- **Files:** `src/demo_1/fix_prompts.py` (new), `src/demo_1/security_audit.py`, `src/demo_1/pr_review.py`, `src/demo_1/api.py`, `dashboard/src/components/AuditLive.tsx` (new), `dashboard/src/components/CopyButton.tsx` (new), `dashboard/src/app/api/audit/[owner]/[repo]/route.ts` (new), `dashboard/src/components/AuditControls.tsx`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx`, `dashboard/src/lib/api.ts`, `dashboard/src/app/globals.css`
+- **Why:** Requested: make the audit semi-verbose (show which file is being scanned) with engaging animation while waiting, and give a combined prompt plus per-issue prompts for an AI coding agent, like CodeRabbit.
+- **Status:** uncommitted. Verified with a fake OpenAI server: a full audit run in a production build of the dashboard, plus a dry-run PR review on PR #1 (nothing posted). tsc and eslint clean; offline tests pass.

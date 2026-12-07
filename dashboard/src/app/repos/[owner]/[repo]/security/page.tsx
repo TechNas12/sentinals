@@ -2,6 +2,8 @@ import Link from "next/link";
 import { Suspense } from "react";
 
 import { AuditControls } from "@/components/AuditControls";
+import { AuditLive } from "@/components/AuditLive";
+import { CopyButton } from "@/components/CopyButton";
 import {
   ApiError,
   getAudit,
@@ -74,6 +76,31 @@ function formatWhen(iso: string | null) {
   });
 }
 
+/** A ready-to-paste prompt for a coding agent, collapsed until opened. */
+function PromptBlock({ summary, prompt }: { summary: string; prompt: string }) {
+  return (
+    <details className="group mt-3 rounded-md border border-zinc-800 bg-zinc-950/60">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+        <svg
+          viewBox="0 0 16 16"
+          aria-hidden
+          className="size-3 transition-transform group-open:rotate-90"
+          fill="currentColor"
+        >
+          <path d="M6.22 3.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06-1.06L9.94 8 6.22 4.28a.75.75 0 0 1 0-1.06Z" />
+        </svg>
+        {summary}
+      </summary>
+      <div className="relative border-t border-zinc-800">
+        <CopyButton text={prompt} label="Copy" className="absolute right-2 top-2 bg-zinc-900" />
+        <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words p-3 pr-20 font-mono text-[12px] leading-relaxed text-zinc-300">
+          {prompt}
+        </pre>
+      </div>
+    </details>
+  );
+}
+
 function FindingItem({ run, f }: { run: AuditRun; f: Finding }) {
   return (
     <li id={f.id} className="scroll-mt-6 px-5 py-4">
@@ -130,6 +157,7 @@ function FindingItem({ run, f }: { run: AuditRun; f: Finding }) {
           </>
         )}
       </dl>
+      {f.agent_prompt && <PromptBlock summary="Prompt for AI agent" prompt={f.agent_prompt} />}
     </li>
   );
 }
@@ -234,9 +262,22 @@ function AuditReport({ run }: { run: AuditRun }) {
       </section>
 
       <section>
-        <h2 className="mb-3 text-sm font-medium uppercase tracking-wider text-zinc-500">
-          Findings ({r.findings.length})
-        </h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium uppercase tracking-wider text-zinc-500">
+            Findings ({r.findings.length})
+          </h2>
+          {r.agent_prompt_all && (
+            <CopyButton text={r.agent_prompt_all} label="Copy prompt to fix all" />
+          )}
+        </div>
+        {r.agent_prompt_all && r.findings.length > 1 && (
+          <div className="mb-3">
+            <PromptBlock
+              summary={`Prompt for AI agent: fix all ${r.findings.length} findings`}
+              prompt={r.agent_prompt_all}
+            />
+          </div>
+        )}
         {r.findings.length === 0 ? (
           <p className="rounded-lg border border-dashed border-zinc-800 p-6 text-center text-sm text-zinc-500">
             No verified findings.
@@ -364,7 +405,7 @@ async function SecurityView({ params }: { params: Params }) {
             )}
           </p>
         </div>
-        <AuditControls owner={owner} repo={repo} running={running} step={run?.step ?? null} />
+        <AuditControls owner={owner} repo={repo} running={running} />
       </header>
 
       {!run && (
@@ -386,10 +427,18 @@ async function SecurityView({ params }: { params: Params }) {
       )}
 
       {run && running && (
-        <div className="flex items-center gap-3 rounded-lg border border-cyan-900/60 bg-cyan-950/30 p-5 text-sm text-cyan-200">
-          <span className="size-4 animate-spin rounded-full border-2 border-cyan-300/30 border-t-cyan-300" />
-          {run.step}… this usually takes one to three minutes.
-        </div>
+        <AuditLive
+          key={run.id}
+          owner={owner}
+          repo={repo}
+          initial={{
+            status: run.status,
+            step: run.step,
+            started_at: run.started_at,
+            error: run.error,
+            live: run.live ?? null,
+          }}
+        />
       )}
 
       {run?.status === "failed" && (

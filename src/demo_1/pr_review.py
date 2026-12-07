@@ -20,10 +20,12 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+from demo_1.fix_prompts import combined_prompt, details_block, finding_prompt
 from demo_1.github_app import GitHubApp, GitHubAppError
 from demo_1.security_audit import (
     BATCH_BYTES,
@@ -33,7 +35,9 @@ from demo_1.security_audit import (
     SYSTEM,
     AuditError,
     LLMLike,
+    Progress,
     RawFinding,
+    _issues_by_file,
     ReviewResult,
     TriageResult,
     _local_findings,
@@ -43,6 +47,7 @@ from demo_1.security_audit import (
     is_sensitive,
     mask_secrets,
     now_iso,
+    plural,
     skip_reason,
     triage_prompt,
     verify_evidence,
@@ -210,12 +215,14 @@ def _fingerprint(*parts: str) -> str:
     return hashlib.sha1("|".join(" ".join(p.split()) for p in parts).encode()).hexdigest()[:12]
 
 
-def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, number: int, progress) -> dict:
-    progress("Reading the pull request")
+def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, number: int, progress: Progress) -> dict:
+    progress.phase("download", "Reading the pull request", f"Reading pull request #{number}")
     pr = _get_ok(gh, f"/repos/{owner}/{repo}/pulls/{number}")
     head_sha = pr["head"]["sha"]
     full_name = pr["base"]["repo"]["full_name"]
+    progress.run["head_sha"] = head_sha
     changed = _list_files(gh, owner, repo, number)
+    progress.log(f"{len(changed)} changed files at {head_sha[:7]}")
 
     skipped: list[dict] = []
     sensitive: list[str] = []
@@ -246,7 +253,7 @@ def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, numb
             "commentable": commentable,
         }
 
-    progress("Fetching changed files")
+    progress.phase("select", "Fetching changed files", f"Fetching {len(candidates)} changed files at the PR head")
     with ThreadPoolExecutor(max_workers=8) as pool:
         texts = dict(
             zip(candidates, pool.map(lambda p: _file_at(gh, owner, repo, p, head_sha), candidates))
@@ -280,6 +287,10 @@ def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, numb
         blocks[path] = block
         used += len(block)
     reviewed = list(blocks)
+    progress.set_files(reviewed)
+    progress.log(f"Reviewing {len(reviewed)} of {len(changed)} changed files; skipped {len(skipped)}")
+    if sensitive:
+        progress.log("Flagged sensitive files without reading them: " + ", ".join(sensitive[:5]))
 
     raw: list[RawFinding] = []
     batches: list[list[str]] = []
@@ -293,12 +304,15 @@ def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, numb
         size += len(blocks[path])
     if current:
         batches.append(current)
+    progress.phase("review", "Reviewing changes", f"Reviewing the changes in {plural(len(batches), 'batch', 'batches')}")
     for i, batch in enumerate(batches, 1):
-        progress(f"Reviewing changes ({i}/{len(batches)})")
+        progress.scanning(batch, i, len(batches), verb="Reviewing changed")
         prompt = _review_prompt(full_name, pr, [blocks[p] for p in batch])
-        raw += llm.parse(SYSTEM, prompt, ReviewResult).findings
+        found = llm.parse(SYSTEM, prompt, ReviewResult).findings
+        raw += found
+        progress.scanned(batch, _issues_by_file(found))
 
-    progress("Verifying evidence")
+    progress.phase("verify", "Verifying evidence", f"Checking {len(raw)} quotes against the code")
     verified: list[dict] = []
     unverified = 0
     for f in raw:
@@ -348,7 +362,7 @@ def review_pull_request(gh: GitHubApp, llm: LLMLike, owner: str, repo: str, numb
     triaged_out = duplicates = 0
     chains: list[dict] = []
     if verified:
-        progress("Triaging findings")
+        progress.phase("triage", "Triaging findings", f"Ranking {len(verified)} findings")
         context = (
             f"Pull request #{number}: {pr['title']}\n"
             f"Changed files: {json.dumps([c['filename'] for c in changed][:100])}\n"
@@ -421,6 +435,8 @@ def comment_body(f: dict) -> str:
         "",
         f"**Suggested fix:** {_md(f['fix'])}",
         "",
+        details_block("🤖 Prompt for AI agents", finding_prompt(f)),
+        "",
         "<sub>🔒 Sentinals security review</sub>",
         f"<!-- sentinals:fp={f['fp']} -->",
     ]
@@ -459,6 +475,12 @@ def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) ->
 
     if in_pr:
         out += table(in_pr)
+        where = f"pull request #{pr['number']} ({pr['head']} → {pr['base']})"
+        out += ["", details_block(
+            "🤖 Prompt for AI agents: fix the issue in this PR" if len(in_pr) == 1
+            else f"🤖 Prompt for AI agents: fix all {len(in_pr)} issues in this PR",
+            combined_prompt(in_pr, where),
+        )]
     else:
         out.append("✅ No security issues found in the changed code.")
 
@@ -470,6 +492,10 @@ def summary_body(result: dict, run: dict, new_count: int, dismissed: int = 0) ->
     if outside:
         out += ["", f"<details><summary>Also noticed in changed files, outside the changed lines ({len(outside)})</summary>", ""]
         out += table(outside)
+        out += ["", details_block(
+            "🤖 Prompt for AI agents: fix these too",
+            combined_prompt(outside, f"the files changed by pull request #{pr['number']}"),
+        )]
         out += ["", "</details>"]
 
     skipped = cov["files_skipped"]
@@ -623,6 +649,118 @@ def dismiss(owner: str, repo: str, number: int, fp: str, by: str, title: str) ->
     _write_json(_record_path(owner, repo, number, ".dismissed"), dismissed)
 
 
+PHASE_LABELS = {
+    "download": "Read the PR",
+    "select": "Fetch changed files",
+    "threat_model": "Threat model",
+    "review": "Review changes",
+    "verify": "Verify evidence",
+    "triage": "Triage",
+}
+FILE_STATE = {"done": "✅", "scanning": "🔍", "queued": "⏳"}
+
+
+def progress_body(run: dict) -> str:
+    """The summary comment while a review is running."""
+    live = run.get("live") or {}
+    sha = (run.get("head_sha") or "")[:7]
+    phases = [p for p in live.get("phases", []) if p != "threat_model"]  # PR reviews skip it
+    current = live.get("phase")
+    idx = phases.index(current) if current in phases else 0
+    files = live.get("files", [])
+    done = sum(1 for f in files if f["state"] == "done")
+    rail = " → ".join(
+        f"**{PHASE_LABELS[p]}**" if p == current else (f"~~{PHASE_LABELS[p]}~~" if i < idx else PHASE_LABELS[p])
+        for i, p in enumerate(phases)
+    )
+    out = [
+        SUMMARY_MARKER,
+        "## 🔒 Sentinals security review",
+        "",
+        f"⏳ **Review in progress**{f' for `{sha}`' if sha else ''}: {_md(run.get('step') or '')}…",
+        "",
+        rail,
+        "",
+    ]
+    if files:
+        out.append(
+            f"{done} of {len(files)} files reviewed"
+            + (f" · {live.get('potential_issues', 0)} possible issues to verify so far" if live.get("potential_issues") else "")
+        )
+        out += ["", "| | File | Status |", "|---|---|---|"]
+        for f in files[:30]:
+            status = {
+                "done": f"{f['issues']} possible issue{'s' if f['issues'] != 1 else ''}" if f["issues"] else "nothing found",
+                "scanning": "**reviewing now**",
+                "queued": "queued",
+            }[f["state"]]
+            out.append(f"| {FILE_STATE[f['state']]} | `{f['path']}` | {status} |")
+        if len(files) > 30:
+            out.append(f"| | and {len(files) - 30} more | |")
+    log = live.get("log", [])[-8:]
+    if log:
+        out += ["", "<details><summary>Activity</summary>", ""]
+        out += [f"- `{e['at'][11:19]}` {_md(e['text'])}" for e in log]
+        out += ["", "</details>"]
+    out += ["", "<sub>This comment updates while the review runs and turns into the results when it's done.</sub>"]
+    return "\n".join(out)
+
+
+class LiveComment:
+    """Keeps the PR's summary comment showing live progress (throttled).
+
+    In a dry run nothing is posted; the latest body is kept on the run for inspection.
+    """
+
+    MIN_INTERVAL = 4.0
+
+    def __init__(self, gh: GitHubApp, run: dict) -> None:
+        self.gh = gh
+        self.run = run
+        self.comment_id: int | None = None
+        self.looked_up = False
+        self.last_sent = 0.0
+        self.last_phase = None
+
+    def _base(self) -> str:
+        return f"/repos/{self.run['owner']}/{self.run['repo']}/issues"
+
+    def _send(self, body: str) -> None:
+        if self.run["dry_run"]:
+            self.run["progress_comment"] = body
+            return
+        if not self.looked_up:
+            self.looked_up = True
+            bot = f"{self.gh.app_slug()}[bot]"
+            for c in _paginate(self.gh, f"{self._base()}/{self.run['number']}/comments"):
+                if c.get("user", {}).get("login") == bot and SUMMARY_MARKER in (c.get("body") or ""):
+                    self.comment_id = c["id"]
+        if self.comment_id:
+            self.gh.request("PATCH", f"{self._base()}/comments/{self.comment_id}", json={"body": body})
+        else:
+            resp = self.gh.request("POST", f"{self._base()}/{self.run['number']}/comments", json={"body": body})
+            if resp.status_code < 400:
+                self.comment_id = resp.json()["id"]
+
+    def update(self, run: dict) -> None:
+        phase = (run.get("live") or {}).get("phase")
+        now = time.monotonic()
+        if phase == self.last_phase and now - self.last_sent < self.MIN_INTERVAL:
+            return
+        self.last_phase, self.last_sent = phase, now
+        self._send(progress_body(run))
+
+    def failed(self) -> None:
+        try:
+            self._send(
+                f"{SUMMARY_MARKER}\n## 🔒 Sentinals security review\n\n"
+                f"⚠️ **The review failed:** {_md(self.run.get('error') or 'unknown error')}\n\n"
+                f"Mention `@{self.gh.app_slug()} review` to try again."
+            )
+        except Exception:
+            pass
+
+
 class PRReviewManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -668,10 +806,10 @@ class PRReviewManager:
 
     def _work(self, gh: GitHubApp, llm: LLMLike, run: dict, key: str) -> None:
         while True:
+            live = LiveComment(gh, run)
+            progress = Progress(run, on_change=live.update)
             try:
-                result = review_pull_request(
-                    gh, llm, run["owner"], run["repo"], run["number"], lambda s: run.update(step=s)
-                )
+                result = review_pull_request(gh, llm, run["owner"], run["repo"], run["number"], progress)
                 run["step"] = "Posting on GitHub" if not run["dry_run"] else "Building the review"
                 run["posted"] = post_review(gh, run["owner"], run["repo"], result, run, run["dry_run"])
                 run["result"] = result
@@ -681,6 +819,7 @@ class PRReviewManager:
             except Exception as exc:
                 run["status"] = "failed"
                 run["error"] = str(exc) if isinstance(exc, (AuditError, GitHubAppError)) else f"{type(exc).__name__}: {exc}"
+                live.failed()
             run["finished_at"] = now_iso()
             run["usage"] = dict(llm.usage)
             self._save(run)

@@ -16,6 +16,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from demo_1.commit_graph import RepoNotFound, build_commit_graph
+from demo_1.fix_prompts import add_prompts
 from demo_1.github_app import GitHubApp, GitHubAppError
 from demo_1.llm import LLM, LLMError
 from demo_1.pr_chat import CHAT_EVENTS
@@ -193,7 +194,10 @@ def start_audit(owner: str, repo: str, request: Request) -> dict:
 def latest_audit(owner: str, repo: str) -> dict | None:
     """The latest audit run (running or finished), or null if the repo was never audited."""
     _check_names(owner, repo)
-    return audits.latest(owner, repo)
+    run = audits.latest(owner, repo)
+    if run and run.get("result"):
+        run = {**run, "result": add_prompts(run["result"], f"the {run['full_name']} repository")}
+    return run
 
 
 @app.get("/api/repos/{owner}/{repo}/audits")
