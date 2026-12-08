@@ -165,6 +165,7 @@ export type AuditResult = {
   dropped: { unverified: number; triaged_out: number; duplicates: number };
   agent_prompt_all?: string | null;
   coverage: {
+    mode?: AuditMode;
     files_total: number;
     files_reviewed: string[];
     bytes_reviewed: number;
@@ -200,6 +201,7 @@ export type AuditRun = {
   private: boolean;
   default_branch: string;
   commit_sha: string | null;
+  selection?: AuditSelection;
   model: string;
   status: "running" | "done" | "failed";
   step: string;
@@ -225,13 +227,38 @@ export const getAudit = (owner: string, repo: string) =>
 export const getAudits = (owner: string, repo: string) =>
   get<AuditSummary[]>(`${repoPath(owner, repo)}/audits`);
 
-export async function startAudit(owner: string, repo: string): Promise<void> {
+/** Which files an audit reviews: the scored top picks, every file, or a hand-picked list. */
+export type AuditMode = "recommended" | "all" | "custom";
+
+export type AuditSelection = {
+  mode: AuditMode;
+  paths?: string[] | null;
+  commit_sha?: string | null;
+};
+
+/** The default branch's files for the audit file picker (paths and sizes, no contents). */
+export type AuditFiles = {
+  commit_sha: string;
+  files: { path: string; bytes: number; recommended: boolean }[];
+  excluded: { path: string; reason: string }[];
+  truncated: boolean;
+  batch_bytes: number;
+};
+
+export const getAuditFiles = (owner: string, repo: string) =>
+  get<AuditFiles>(`${repoPath(owner, repo)}/audit/files`);
+
+export async function startAudit(
+  owner: string,
+  repo: string,
+  selection?: AuditSelection,
+): Promise<void> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}${repoPath(owner, repo)}/audit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify(selection ?? {}),
     });
   } catch {
     throw new ApiError(`Can't reach the Sentinals API at ${API_URL}.`, 0);
