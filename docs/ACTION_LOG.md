@@ -170,7 +170,7 @@ Entry format:
   - Checked: a smoke test on an in-memory repo (chunking, all/custom selection, exclusions); the live file list for TechNas12/dahotre-arts (114 reviewable, 5 large files now included); and in the browser, a custom audit of the 10 `app/actions/*.ts` files plus `lib/supabase/admin.ts`, with `reports.ts` read in 2 parts. That run found 7 verified findings (the earlier run found 2), cost 7 model calls and 76k tokens, and the Coverage card showed "Custom: 11 chosen files". An "All files" run (~38 calls) was not run.
 - **Files:** `src/demo_1/security_audit.py`, `src/demo_1/api.py`, `dashboard/src/lib/api.ts`, `dashboard/src/app/repos/[owner]/[repo]/security/actions.ts`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx`, `dashboard/src/components/AuditControls.tsx`, `dashboard/src/components/AuditFilePicker.tsx` (new)
 - **Why:** Requested: scan all the files in the security audit, or at least give options to select the files; keep the existing file-type exclusions.
-- **Status:** done (uncommitted)
+- **Status:** committed in `90666cf` (branch `feat/audit-file-selection`)
 
 ### 2026-12-08 — "Re-run audit" tab on the Security page
 - **What:** The Security page now has two tabs, **Report** and **Re-run audit**, kept in the URL hash (`#rerun`).
@@ -182,10 +182,10 @@ Entry format:
   - Checked in the browser: the tabs and hash work, including after a reload. The last run's 11 files were pre-selected. Re-run started a custom audit on the latest `main` commit and switched to the live view, and the buttons were disabled while it ran. That run then failed at review batch 2 with "OpenAI request failed: Connection error", during a brief network outage on this machine. GitHub and OpenAI were reachable again right after, and it wasn't re-run.
 - **Files:** `dashboard/src/components/SecurityTabs.tsx` (new), `dashboard/src/components/AuditFilePicker.tsx`, `dashboard/src/app/repos/[owner]/[repo]/security/page.tsx`
 - **Why:** Requested: a tab in /security for re-running the audit.
-- **Status:** done (uncommitted)
+- **Status:** committed in `90666cf` (branch `feat/audit-file-selection`)
 
 ### 2026-12-08 — Fix: no button worked when the dashboard was opened by IP
 - **What:** On `http://100.86.97.24:3000`, the dashboard rendered but React never hydrated, so "Run audit", the tabs and every other button did nothing. The Next dev server only serves its dev scripts and HMR to localhost. Added `allowedDevOrigins: ["100.86.97.24", ...DEV_ORIGINS]` to `dashboard/next.config.ts`; more hostnames can be added with `DEV_ORIGINS="host1,host2"`. Checked on the IP address: the page hydrates, the Run audit menu opens, and "Choose files…" loads the file list (114 files) through a server action. No audit was started.
 - **Files:** `dashboard/next.config.ts`
 - **Why:** User reported that the Run audit button was not working.
-- **Status:** done (uncommitted)
+- **Status:** committed in `90666cf` (branch `feat/audit-file-selection`)
