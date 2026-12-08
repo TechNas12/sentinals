@@ -30,7 +30,9 @@ from demo_1.github_app import GitHubApp, GitHubAppError
 from demo_1.utils import get_artifacts_dir
 
 MAX_TARBALL_BYTES = 100 * 1024 * 1024
-MAX_FILE_BYTES = 60_000
+MAX_FILE_BYTES = 60_000  # PR reviews: bigger files are skipped
+MAX_AUDIT_FILE_BYTES = 1_000_000  # audits: bigger files are reviewed in chunks, up to this size
+MAX_SELECTED_PATHS = 5_000
 REVIEW_BUDGET_BYTES = 150_000
 MAX_REVIEW_FILES = 60
 BATCH_BYTES = 40_000
@@ -221,7 +223,7 @@ def is_sensitive(path: str) -> bool:
     return name.startswith("service-account") and name.endswith(".json")
 
 
-def skip_reason(path: str, size: int) -> str | None:
+def skip_reason(path: str, size: int, max_bytes: int = MAX_FILE_BYTES) -> str | None:
     p = PurePosixPath(path)
     if any(part in SKIP_DIRS for part in p.parts[:-1]):
         return "vendored or generated directory"
@@ -243,8 +245,8 @@ def skip_reason(path: str, size: int) -> str | None:
     )
     if not known:
         return "file type not reviewed"
-    if size > MAX_FILE_BYTES:
-        return f"larger than {MAX_FILE_BYTES // 1000} KB"
+    if size > max_bytes:
+        return f"larger than {max_bytes // 1000} KB"
     return None
 
 
@@ -272,7 +274,7 @@ def read_snapshot(data: bytes) -> tuple[dict[str, str], list[str], list[dict], l
                 sensitive.append(path)
                 skipped.append({"path": path, "reason": "sensitive file (not sent to the model)"})
                 continue
-            reason = skip_reason(path, member.size)
+            reason = skip_reason(path, member.size, MAX_AUDIT_FILE_BYTES)
             if reason:
                 skipped.append({"path": path, "reason": reason})
                 continue
@@ -289,6 +291,11 @@ def read_snapshot(data: bytes) -> tuple[dict[str, str], list[str], list[dict], l
 
 
 def _score(path: str, text: str) -> int:
+    return _path_score(path) + min(30, 3 * len(RISKY_CONTENT.findall(text)))
+
+
+def _path_score(path: str) -> int:
+    """The part of `_score` that needs only the path (used before any file is downloaded)."""
     p = PurePosixPath(path)
     name, ext = p.name, p.suffix.lower()
     if name in MANIFESTS or name.startswith("requirements"):
@@ -305,7 +312,6 @@ def _score(path: str, text: str) -> int:
         score = 10
     if RELEVANT_NAME.search(path):
         score += 25
-    score += min(30, 3 * len(RISKY_CONTENT.findall(text)))
     if re.search(r"(^|/)(tests?|spec|__tests__|examples?|docs?)/|test_|_test\.|\.spec\.|\.test\.", path, re.I):
         score -= 30
     if name.startswith("README"):
@@ -314,22 +320,41 @@ def _score(path: str, text: str) -> int:
     return score
 
 
-def select_files(files: dict[str, str]) -> tuple[list[str], list[dict]]:
-    """Pick the highest-scoring files within the review budget."""
-    ranked = sorted(files, key=lambda f: (-_score(f, files[f]), f))
-    chosen: list[str] = []
-    over_budget: list[dict] = []
+SelectionMode = Literal["recommended", "all", "custom"]
+
+
+def _budget_walk(ranked: list[tuple[str, int]]) -> tuple[list[str], list[str]]:
+    """Split (path, bytes) pairs, best first, into (within budget, over budget)."""
+    within: list[str] = []
+    over: list[str] = []
     used = 0
-    for path in ranked:
-        size = len(files[path].encode("utf-8"))
-        if not files[path].strip():
+    for path, size in ranked:
+        if len(within) >= MAX_REVIEW_FILES or used + size > REVIEW_BUDGET_BYTES:
+            over.append(path)
             continue
-        if len(chosen) >= MAX_REVIEW_FILES or used + size > REVIEW_BUDGET_BYTES:
-            over_budget.append({"path": path, "reason": "lower priority, over the review budget"})
-            continue
-        chosen.append(path)
+        within.append(path)
         used += size
-    return chosen, over_budget
+    return within, over
+
+
+def select_files(
+    files: dict[str, str], mode: SelectionMode = "recommended", paths: list[str] | None = None
+) -> tuple[list[str], list[dict]]:
+    """Choose the files to review. Returns (chosen, skipped with reasons).
+
+    recommended: the highest-scoring files within the review budget.
+    all:         every reviewable file, best first.
+    custom:      the given paths that are reviewable files, best first.
+    """
+    ranked = sorted((f for f in files if files[f].strip()), key=lambda f: (-_score(f, files[f]), f))
+    if mode == "all":
+        return ranked, []
+    if mode == "custom":
+        wanted = set(paths or [])
+        chosen = [p for p in ranked if p in wanted]
+        return chosen, [{"path": p, "reason": "not selected"} for p in ranked if p not in wanted]
+    chosen, over = _budget_walk([(p, len(files[p].encode("utf-8"))) for p in ranked])
+    return chosen, [{"path": p, "reason": "lower priority, over the review budget"} for p in over]
 
 
 # --------------------------------------------------------------------------- #
@@ -345,11 +370,15 @@ SYSTEM = (
 )
 
 
-def _numbered(path: str, text: str) -> str:
+def _numbered(path: str, text: str, start: int = 1, end: int | None = None) -> str:
+    """The file (or lines start..end of it) with line numbers, as the model sees it."""
     lines = text.splitlines()
-    width = len(str(len(lines))) or 1
-    body = "\n".join(f"{i:>{width}}| {line}" for i, line in enumerate(lines, 1))
-    return f"=== FILE: {path} ===\n{body}"
+    total = len(lines)
+    end = total if end is None else end
+    width = len(str(total)) or 1
+    body = "\n".join(f"{i:>{width}}| {lines[i - 1]}" for i in range(start, end + 1))
+    part = "" if start == 1 and end == total else f" (lines {start}-{end} of {total})"
+    return f"=== FILE: {path}{part} ===\n{body}"
 
 
 def _threat_model_prompt(repo: str, all_paths: list[str], files: dict[str, str], chosen: list[str]) -> str:
@@ -384,13 +413,13 @@ def _threat_model_prompt(repo: str, all_paths: list[str], files: dict[str, str],
     )
 
 
-def _review_prompt(repo: str, model: ThreatModel, batch: list[str], files: dict[str, str]) -> str:
+def _review_prompt(repo: str, model: ThreatModel, batch: list["Unit"], files: dict[str, str]) -> str:
     tm = {
         "summary": model.summary,
         "entry_points": [e.model_dump() for e in model.entry_points],
         "trust_boundaries": [b.name for b in model.trust_boundaries],
     }
-    code = "\n\n".join(_numbered(p, files[p]) for p in batch)
+    code = "\n\n".join(_numbered(p, files[p], start, end) for p, start, end in batch)
     return (
         f"Repository: {repo}\nThreat model context: {json.dumps(tm)}\n\n"
         "Review the files below for security vulnerabilities: injection (SQL, command, code, "
@@ -401,6 +430,8 @@ def _review_prompt(repo: str, model: ThreatModel, batch: list[str], files: dict[
         "risky dependency pins, and dangerous CI/CD or container settings.\n"
         "Rules:\n"
         "- Report only issues visible in these files. No style issues, no generic advice.\n"
+        "- A header like '(lines 400-800 of 1500)' means you see only that part of a large "
+        "file; judge what is shown and keep the real line numbers.\n"
         "- evidence_quote: copy 1 to 5 consecutive lines EXACTLY as they appear in the file, "
         "without the line-number prefix (the part before '| ').\n"
         "- line_start / line_end: the line numbers of that quote.\n"
@@ -612,10 +643,19 @@ class Progress:
         names = ", ".join(_short(p) for p in paths[:4]) + (f" and {len(paths) - 4} more" if len(paths) > 4 else "")
         self.log(f"Scanning {names} (batch {batch} of {batches})")
 
-    def scanned(self, paths: list[str], issues: dict[str, int]) -> None:
-        done = set(paths)
+    def scanned(self, paths: list[str], issues: dict[str, int], finished: list[str] | None = None) -> None:
+        """Record a batch's results. `finished`: paths fully reviewed (default: all of `paths`);
+        a large file split over several batches stays "scanning" until its last part."""
+        seen = set(paths)
+        done = seen if finished is None else set(finished)
         files = [
-            {**f, "state": "done", "issues": issues.get(f["path"], 0)} if f["path"] in done else f
+            {
+                **f,
+                "state": "done" if f["path"] in done else f["state"],
+                "issues": f["issues"] + issues.get(f["path"], 0),
+            }
+            if f["path"] in seen
+            else f
             for f in self.run["live"]["files"]
         ]
         found = sum(issues.get(p, 0) for p in paths)
@@ -649,20 +689,58 @@ def _issues_by_file(findings: list["RawFinding"]) -> dict[str, int]:
     return counts
 
 
-def _batches(paths: list[str], files: dict[str, str]) -> list[list[str]]:
-    batches: list[list[str]] = []
-    current: list[str] = []
+Unit = tuple[str, int, int]  # (path, first line, last line), 1-based and inclusive
+
+
+def _units(path: str, text: str) -> list[Unit]:
+    """The whole file, or ~BATCH_BYTES parts of it split on line boundaries."""
+    lines = text.splitlines()
+    if not lines:
+        return []
+    if len(text) <= BATCH_BYTES:
+        return [(path, 1, len(lines))]
+    units: list[Unit] = []
+    start, size = 1, 0
+    for i, line in enumerate(lines, 1):
+        n = len(line) + 1
+        if size and size + n > BATCH_BYTES:
+            units.append((path, start, i - 1))
+            start, size = i, 0
+        size += n
+    units.append((path, start, len(lines)))
+    return units
+
+
+def _unit_size(unit: Unit, files: dict[str, str]) -> int:
+    path, start, end = unit
+    lines = files[path].splitlines()
+    return sum(len(line) + 1 for line in lines[start - 1 : end])
+
+
+def _batches(paths: list[str], files: dict[str, str]) -> list[list[Unit]]:
+    batches: list[list[Unit]] = []
+    current: list[Unit] = []
     size = 0
     for path in paths:
-        n = len(files[path])
-        if current and size + n > BATCH_BYTES:
-            batches.append(current)
-            current, size = [], 0
-        current.append(path)
-        size += n
+        for unit in _units(path, files[path]):
+            n = _unit_size(unit, files)
+            if current and size + n > BATCH_BYTES:
+                batches.append(current)
+                current, size = [], 0
+            current.append(unit)
+            size += n
     if current:
         batches.append(current)
     return batches
+
+
+def _batch_paths(batch: list[Unit]) -> list[str]:
+    return list(dict.fromkeys(p for p, _, _ in batch))
+
+
+def _finished_paths(batch: list[Unit], files: dict[str, str]) -> list[str]:
+    """Paths whose last line is in this batch."""
+    return list(dict.fromkeys(p for p, _, end in batch if end >= len(files[p].splitlines())))
 
 
 def _local_findings(sensitive: list[str]) -> list[dict]:
@@ -689,15 +767,24 @@ def _local_findings(sensitive: list[str]) -> list[dict]:
     ]
 
 
-def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) -> dict:
+MODE_LABEL = {"recommended": "recommended files", "all": "all files", "custom": "the files you chose"}
+
+
+def audit_snapshot(
+    llm: LLMLike, repo: str, tarball: bytes, progress: Progress, selection: dict | None = None
+) -> dict:
     """Run passes A-C over a downloaded snapshot. Returns the result part of a run."""
+    selection = selection or {"mode": "recommended", "paths": None}
+    mode = selection.get("mode") or "recommended"
     progress.phase("select", "Picking files", f"Unpacking the snapshot ({len(tarball) // 1024} KB) in memory")
     files, all_paths, skipped, sensitive = read_snapshot(tarball)
-    chosen, over_budget = select_files(files)
-    skipped += over_budget
+    chosen, not_chosen = select_files(files, mode, selection.get("paths"))
+    skipped += not_chosen
+    if mode == "custom" and not chosen:
+        raise AuditError("None of the chosen files can be reviewed at this commit.")
     progress.set_files(chosen)
     progress.log(
-        f"Picked {len(chosen)} of {len(all_paths)} files to review "
+        f"Reviewing {MODE_LABEL.get(mode, mode)}: {len(chosen)} of {len(all_paths)} files "
         f"({sum(len(files[p]) for p in chosen) // 1000} KB); skipped {len(skipped)}"
     )
     if sensitive:
@@ -717,10 +804,11 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
     batches = _batches(chosen, files)
     progress.phase("review", "Reviewing files", f"Reviewing {plural(len(chosen), 'file')} in {plural(len(batches), 'batch', 'batches')}")
     for i, batch in enumerate(batches, 1):
-        progress.scanning(batch, i, len(batches))
+        paths = _batch_paths(batch)
+        progress.scanning(paths, i, len(batches))
         found = llm.parse(SYSTEM, _review_prompt(repo, model, batch, files), ReviewResult).findings
         raw += found
-        progress.scanned(batch, _issues_by_file(found))
+        progress.scanned(paths, _issues_by_file(found), _finished_paths(batch, files))
 
     progress.phase("verify", "Verifying evidence", f"Checking {len(raw)} quotes against the code")
     verified: list[dict] = []
@@ -781,11 +869,65 @@ def audit_snapshot(llm: LLMLike, repo: str, tarball: bytes, progress: Progress) 
         "attack_chains": attack_chains,
         "dropped": {"unverified": unverified, "triaged_out": triaged_out, "duplicates": duplicates},
         "coverage": {
+            "mode": mode,
             "files_total": len(all_paths),
             "files_reviewed": chosen,
             "bytes_reviewed": sum(len(files[p].encode("utf-8")) for p in chosen),
             "files_skipped": skipped,
         },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# The file list for choosing what to audit (paths and sizes only, no download)
+# --------------------------------------------------------------------------- #
+
+
+def classify_tree(entries: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split git tree entries ({path, size}) into (reviewable files, excluded files with reasons).
+
+    Reviewable files are ordered best first and carry `recommended`: whether the default
+    audit would pick them (judged by path and size, since contents aren't read here).
+    """
+    reviewable: list[tuple[str, int]] = []
+    excluded: list[dict] = []
+    for e in entries:
+        path, size = e["path"], int(e.get("size") or 0)
+        if is_sensitive(path):
+            excluded.append({"path": path, "reason": "sensitive file (not sent to the model)"})
+            continue
+        reason = skip_reason(path, size, MAX_AUDIT_FILE_BYTES)
+        if reason:
+            excluded.append({"path": path, "reason": reason})
+        elif size > 0:
+            reviewable.append((path, size))
+    reviewable.sort(key=lambda ps: (-_path_score(ps[0]), ps[0]))
+    recommended, _ = _budget_walk(reviewable)
+    picked = set(recommended)
+    files = [{"path": p, "bytes": s, "recommended": p in picked} for p, s in reviewable]
+    return files, sorted(excluded, key=lambda x: x["path"])
+
+
+def list_reviewable(gh: GitHubApp, owner: str, repo: str, ref: str) -> dict:
+    """Every file of `ref`, split into reviewable and excluded, for the audit file picker."""
+    resp = gh.get(f"/repos/{owner}/{repo}/commits/{ref}")
+    if resp.status_code == 409:
+        raise AuditError("The repository is empty.")
+    if resp.status_code >= 400:
+        raise AuditError(f"Could not read {ref} (GitHub {resp.status_code}).")
+    commit = resp.json()
+    tree = gh.get(f"/repos/{owner}/{repo}/git/trees/{commit['commit']['tree']['sha']}", {"recursive": "1"})
+    if tree.status_code >= 400:
+        raise AuditError(f"Could not list the files (GitHub {tree.status_code}).")
+    data = tree.json()
+    entries = [e for e in data.get("tree", []) if e.get("type") == "blob"]
+    files, excluded = classify_tree(entries)
+    return {
+        "commit_sha": commit["sha"],
+        "files": files,
+        "excluded": excluded,
+        "truncated": bool(data.get("truncated")),
+        "batch_bytes": BATCH_BYTES,
     }
 
 
@@ -825,8 +967,10 @@ class AuditManager:
         tmp.write_text(json.dumps(run, indent=1), encoding="utf-8")
         tmp.replace(path)
 
-    def start(self, gh: GitHubApp, llm: LLMLike, info: dict) -> dict:
+    def start(self, gh: GitHubApp, llm: LLMLike, info: dict, selection: dict | None = None) -> dict:
+        """`selection`: {"mode": "recommended"|"all"|"custom", "paths": [...], "commit_sha": ...}."""
         owner, repo = info["owner"], info["repo"]
+        selection = selection or {"mode": "recommended", "paths": None, "commit_sha": None}
         key = self._key(owner, repo)
         with self._lock:
             if key in self._active:
@@ -840,6 +984,11 @@ class AuditManager:
                 "private": info["private"],
                 "default_branch": info["default_branch"],
                 "commit_sha": None,
+                "selection": {
+                    "mode": selection.get("mode") or "recommended",
+                    "paths": selection.get("paths"),
+                    "commit_sha": selection.get("commit_sha"),
+                },
                 "model": llm.model,
                 "status": "running",
                 "step": "Queued",
@@ -857,16 +1006,19 @@ class AuditManager:
     def _work(self, gh: GitHubApp, llm: LLMLike, run: dict) -> None:
         progress = Progress(run)
         try:
-            progress.phase("download", "Downloading the repository", f"Looking up {run['full_name']}@{run['default_branch']}")
-            resp = gh.get(f"/repos/{run['owner']}/{run['repo']}/commits/{run['default_branch']}")
+            selection = run["selection"]
+            # A file picker pins the commit it listed, so the files scanned match the ones chosen.
+            ref = selection.get("commit_sha") or run["default_branch"]
+            progress.phase("download", "Downloading the repository", f"Looking up {run['full_name']}@{ref[:12]}")
+            resp = gh.get(f"/repos/{run['owner']}/{run['repo']}/commits/{ref}")
             if resp.status_code == 409:
                 raise AuditError("The repository is empty.")
             if resp.status_code >= 400:
-                raise AuditError(f"Could not read the default branch (GitHub {resp.status_code}).")
+                raise AuditError(f"Could not read commit {ref[:12]} (GitHub {resp.status_code}).")
             run["commit_sha"] = resp.json()["sha"]
             progress.log(f"Downloading a snapshot of commit {run['commit_sha'][:7]}")
             tarball = gh.download_tarball(run["owner"], run["repo"], run["commit_sha"], MAX_TARBALL_BYTES)
-            run["result"] = audit_snapshot(llm, run["full_name"], tarball, progress)
+            run["result"] = audit_snapshot(llm, run["full_name"], tarball, progress, selection)
             run["status"] = "done"
             run["step"] = "Done"
             progress.log(f"Done: {len(run['result']['findings'])} findings")

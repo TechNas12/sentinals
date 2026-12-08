@@ -4,6 +4,7 @@ import { Suspense } from "react";
 import { AuditControls } from "@/components/AuditControls";
 import { AuditLive } from "@/components/AuditLive";
 import { CopyButton } from "@/components/CopyButton";
+import { SecurityTabs, type LastRun } from "@/components/SecurityTabs";
 import {
   ApiError,
   getAudit,
@@ -240,6 +241,13 @@ function ThreatModelCard({ tm }: { tm: ThreatModel }) {
   );
 }
 
+function modeLabel(run: AuditRun) {
+  const mode = run.result?.coverage.mode ?? run.selection?.mode ?? "recommended";
+  if (mode === "all") return "All files";
+  if (mode === "custom") return `Custom: ${run.result?.coverage.files_reviewed.length ?? 0} chosen files`;
+  return "Recommended files";
+}
+
 function AuditReport({ run }: { run: AuditRun }) {
   const r = run.result!;
   const skipped = r.coverage.files_skipped;
@@ -319,6 +327,11 @@ function AuditReport({ run }: { run: AuditRun }) {
       <ThreatModelCard tm={r.threat_model} />
 
       <Card title="Coverage">
+        <p className="mb-2">
+          <span className="rounded border border-zinc-700 px-1.5 py-0.5 text-[11px] text-zinc-300">
+            {modeLabel(run)}
+          </span>
+        </p>
         <p className="text-sm text-zinc-400">
           Reviewed {r.coverage.files_reviewed.length} of {r.coverage.files_total} files (
           {Math.round(r.coverage.bytes_reviewed / 1000)} KB) at{" "}
@@ -410,7 +423,8 @@ async function SecurityView({ params }: { params: Params }) {
 
       {!run && (
         <p className="rounded-lg border border-dashed border-zinc-800 p-10 text-center text-sm text-zinc-500">
-          This repository has not been audited yet. Click <b>Run audit</b> to start.
+          This repository has not been audited yet. Click <b>Run audit</b> to audit the recommended
+          files, every file, or the files you choose.
         </p>
       )}
 
@@ -447,9 +461,25 @@ async function SecurityView({ params }: { params: Params }) {
         </p>
       )}
 
-      {run?.status === "done" && run.result && <AuditReport run={run} />}
+      {run && (
+        <SecurityTabs
+          owner={owner}
+          repo={repo}
+          defaultBranch={detail.default_branch}
+          running={running}
+          lastRun={lastRunOf(run)}
+          report={run.status === "done" && run.result ? <AuditReport run={run} /> : null}
+        />
+      )}
     </div>
   );
+}
+
+/** What the run reviewed (or was asked to review, if it didn't finish), for "Re-run audit". */
+function lastRunOf(run: AuditRun): LastRun {
+  const mode = run.result?.coverage.mode ?? run.selection?.mode ?? "recommended";
+  const paths = run.result?.coverage.files_reviewed ?? run.selection?.paths ?? [];
+  return { mode, paths, commit_sha: run.commit_sha, started_at: run.started_at, status: run.status };
 }
 
 function SecuritySkeleton() {

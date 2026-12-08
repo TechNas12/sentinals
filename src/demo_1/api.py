@@ -8,12 +8,14 @@ import hmac
 import json
 import os
 from functools import lru_cache
+from typing import Literal
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from demo_1.commit_graph import RepoNotFound, build_commit_graph
 from demo_1.fix_prompts import add_prompts
@@ -23,7 +25,14 @@ from demo_1.pr_chat import CHAT_EVENTS
 from demo_1.pr_chat import handle_event as handle_chat_event
 from demo_1.pr_review import REVIEW_ACTIONS, dry_run_forced, pr_reviews
 from demo_1.pr_trigger import auto_review_enabled, on_pull_request
-from demo_1.security_audit import AuditBusy, audits, valid_name
+from demo_1.security_audit import (
+    MAX_SELECTED_PATHS,
+    AuditBusy,
+    AuditError,
+    audits,
+    list_reviewable,
+    valid_name,
+)
 
 APP_SLUG = "sentinals-technas12"
 
@@ -161,8 +170,29 @@ def _check_names(owner: str, repo: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid owner or repository name")
 
 
+class AuditSelection(BaseModel):
+    """Which files an audit reviews. An empty body means "recommended"."""
+
+    mode: Literal["recommended", "all", "custom"] = "recommended"
+    paths: list[str] | None = Field(default=None, max_length=MAX_SELECTED_PATHS)
+    commit_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+
+
+@app.get("/api/repos/{owner}/{repo}/audit/files")
+def audit_files(owner: str, repo: str) -> dict:
+    """Every file of the default branch, split into reviewable and excluded, for the file picker."""
+    _check_names(owner, repo)
+    r = _get_json(f"/repos/{owner}/{repo}")
+    try:
+        return list_reviewable(_gh(), r["owner"]["login"], r["name"], r["default_branch"])
+    except AuditError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (GitHubAppError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub error: {exc}") from exc
+
+
 @app.post("/api/repos/{owner}/{repo}/audit", status_code=202)
-def start_audit(owner: str, repo: str, request: Request) -> dict:
+def start_audit(owner: str, repo: str, request: Request, selection: AuditSelection | None = None) -> dict:
     """Start an AI security audit of the repo's default branch (runs in the background).
 
     Requires a JSON content type: browsers can't send that cross-site without a CORS
@@ -171,6 +201,9 @@ def start_audit(owner: str, repo: str, request: Request) -> dict:
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
         raise HTTPException(status_code=415, detail="Send Content-Type: application/json")
     _check_names(owner, repo)
+    selection = selection or AuditSelection()
+    if selection.mode == "custom" and not selection.paths:
+        raise HTTPException(status_code=400, detail="Choose at least one file to audit.")
     r = _get_json(f"/repos/{owner}/{repo}")
     try:
         llm = LLM()
@@ -185,7 +218,7 @@ def start_audit(owner: str, repo: str, request: Request) -> dict:
         "default_branch": r["default_branch"],
     }
     try:
-        run = audits.start(_gh(), llm, info)
+        run = audits.start(_gh(), llm, info, selection.model_dump())
     except AuditBusy as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"run_id": run["id"], "status": run["status"]}
